@@ -286,7 +286,7 @@ function DefaultNode({ id, selected, directoryName, theme, onSelect, onOpenChat,
 
 export function SessionNode({ id, selected, data }: NodeProps<SessionNodeData>) {
   const { session, skin, theme, onSelect, onOpenChat, onDelete } = data;
-  const directoryName = session.directory.split(/[\\/]/).filter(Boolean).pop() ?? session.directory;
+  const directoryName = session.source_directory.split(/[\\/]/).filter(Boolean).pop() ?? session.source_directory;
 
   if (skin === "minimal") {
     return (

@@ -7,8 +7,8 @@ mod error;
 mod services;
 
 use arachne_agents::{
-    create_conversation_service, llm::SubagentRegistry, paths, ConversationService,
-    ProviderService, SessionService, SnapshotService,
+    llm::SubagentRegistry, paths, ConversationService, ProviderService, SessionService,
+    SnapshotService,
 };
 use services::agent_service::AgentService;
 use services::memory_service::MemoryService;
@@ -114,7 +114,8 @@ pub fn run() {
     let db_path = app_data_dir.join("arachne.sqlite");
     let project_service = ProjectService::new(db_path.clone(), Arc::clone(&stack_detector));
     let session_service = SessionService::new(db_path.clone());
-    let conversation_service = create_conversation_service(app_data_dir.join("conversations"));
+    let conversation_service =
+        ConversationService::new_with_db(app_data_dir.join("conversations"), db_path.clone());
     let snapshot_service = SnapshotService::new(app_data_dir.join("snapshots"));
     let provider_service = ProviderService::new(db_path.clone());
 

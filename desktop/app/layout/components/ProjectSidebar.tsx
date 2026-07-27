@@ -265,7 +265,7 @@ export function ProjectSidebar({ project, onOpenSettings }: ProjectSidebarProps)
                                 className="flex h-7 w-5 shrink-0 items-center justify-center bg-transparent text-[var(--text-muted)] hover:text-[var(--foreground)]"
                                 onClick={() => toggleSessionChats(root.id)}
                                 aria-expanded={!isCollapsed}
-                                aria-label={`${isCollapsed ? "Expand" : "Collapse"} chats for ${directoryName(root.directory)}`}
+                                aria-label={`${isCollapsed ? "Expand" : "Collapse"} chats for ${directoryName(root.source_directory)}`}
                                 title={isCollapsed ? "Expand chats" : "Collapse chats"}
                               >
                                 {isCollapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
@@ -280,16 +280,16 @@ export function ProjectSidebar({ project, onOpenSettings }: ProjectSidebarProps)
                                 activeRoot ? "text-[var(--foreground)]" : "text-[var(--text-muted)]",
                               )}
                               onClick={() => setActiveSession(root.id)}
-                              title={root.directory}
+                              title={root.source_directory}
                             >
-                              <span className="block truncate font-medium">{directoryName(root.directory)}</span>
+                              <span className="block truncate font-medium">{directoryName(root.source_directory)}</span>
                             </button>
                             <button
                               type="button"
                               className="hidden h-7 w-7 shrink-0 items-center justify-center bg-transparent text-[var(--text-muted)] hover:text-[var(--foreground)] group-hover:flex"
                               onClick={() => void createChat(root.id)}
                               title="New chat"
-                              aria-label={`New chat for ${directoryName(root.directory)}`}
+                                aria-label={`New chat for ${directoryName(root.source_directory)}`}
                             >
                               <Plus className="h-3.5 w-3.5" />
                             </button>

@@ -38,8 +38,12 @@ pub async fn create_session(
         session_service.create_top_level_session(project_id, directory, provider, model)?;
     if created {
         if let Err(error) = conversation_service.create_conversation(&id) {
-            let _ = session_service.delete_session(&id);
-            return Err(error);
+            return match session_service.delete_session(&id) {
+                Ok(()) => Err(error),
+                Err(rollback) => Err(format!(
+                    "{error}; additionally failed to roll back session creation: {rollback}"
+                )),
+            };
         }
     }
     Ok(id)
@@ -54,13 +58,32 @@ pub async fn create_session_chat(
     let created = session_service.create_session_chat(&session_id)?;
     if let Some(root_id) = created.created_root_session_id.as_deref() {
         if let Err(error) = conversation_service.create_conversation(root_id) {
-            let _ = session_service.delete_session(root_id);
-            return Err(error);
+            let mut errors = vec![error];
+            if let Err(cleanup) = conversation_service.delete_conversation(root_id) {
+                errors.push(cleanup);
+            }
+            if let Err(rollback) = session_service.rollback_session_chat_creation(created) {
+                errors.push(format!("failed to roll back chat creation: {rollback}"));
+            }
+            return Err(errors.join("; "));
         }
     }
     if let Err(error) = conversation_service.create_conversation(&created.chat_session_id) {
-        let _ = session_service.delete_session(&created.chat_session_id);
-        return Err(error);
+        let mut errors = vec![error];
+        if let Err(cleanup) =
+            conversation_service.delete_conversation(&created.chat_session_id)
+        {
+            errors.push(cleanup);
+        }
+        if let Some(root_id) = created.created_root_session_id.as_deref() {
+            if let Err(cleanup) = conversation_service.delete_conversation(root_id) {
+                errors.push(cleanup);
+            }
+        }
+        if let Err(rollback) = session_service.rollback_session_chat_creation(created) {
+            errors.push(format!("failed to roll back chat creation: {rollback}"));
+        }
+        return Err(errors.join("; "));
     }
     Ok(CreatedSessionChatPayload {
         root_session_id: created.root_session_id,
@@ -98,20 +121,12 @@ pub async fn update_session_title(
 pub async fn delete_session(
     id: String,
     session_service: State<'_, Arc<SessionService>>,
-    conversation_service: State<'_, Arc<ConversationService>>,
 ) -> Result<(), String> {
-    let session = session_service.get_session(&id)?;
-    if session
-        .as_ref()
-        .is_some_and(|session| session.parent_session_id.is_none())
-    {
-        for chat in session_service.session_chats(&id)? {
-            let _ = conversation_service.delete_conversation(&chat.id);
-            session_service.delete_session(&chat.id)?;
-        }
+    let deleted = session_service.delete_session_tree(&id)?;
+    for warning in deleted.cleanup_errors {
+        tracing::warn!(error = %warning, "session deleted with incomplete artifact cleanup");
     }
-    conversation_service.delete_conversation(&id)?;
-    session_service.delete_session(&id)
+    Ok(())
 }
 
 #[tauri::command]

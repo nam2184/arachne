@@ -118,7 +118,8 @@ RUST_LOG=arachne=debug,tauri=info npm run tauri:dev
 
 - `desktop/` - React UI, session canvas, stores, and components.
 - `src-tauri/` - Tauri shell, commands, app services, and IPC wiring.
-- `agents/` - Rust agent runtime, sessions, tools, providers, routing, and persistence.
+- `crates/arachne-agents/` - Rust agent runtime, sessions, tools, providers, routing, and persistence.
+- `crates/arachne-cli/` - Terminal interface for sessions and projects.
 - `src-tauri/icons/` - App icons and logo assets.
 
 ## Useful Commands

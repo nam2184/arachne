@@ -132,24 +132,31 @@ impl AgentService {
         })
     }
 
-    fn begin_active_run(&self, session_id: &str) -> (SessionCancelToken, ActiveRunGuard) {
+    fn begin_active_run(
+        &self,
+        session_id: &str,
+    ) -> Result<(SessionCancelToken, ActiveRunGuard), String> {
         let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
         let cancellation = SessionCancelToken::new();
-        self.active_runs.lock().insert(
+        let mut active_runs = self.active_runs.lock();
+        if active_runs.contains_key(session_id) {
+            return Err(format!("session already has an active run: {session_id}"));
+        }
+        active_runs.insert(
             session_id.to_string(),
             ActiveRun {
                 run_id,
                 cancellation: cancellation.clone(),
             },
         );
-        (
+        Ok((
             cancellation,
             ActiveRunGuard {
                 session_id: session_id.to_string(),
                 run_id,
                 active_runs: Arc::clone(&self.active_runs),
             },
-        )
+        ))
     }
 
     pub fn send_cancel(&self, session_id: &str) -> bool {
@@ -349,6 +356,13 @@ impl AgentService {
         mode: arachne_agents::permission::PermissionMode,
         app: AppHandle,
     ) -> Result<String, String> {
+        let session = self
+            .session_service
+            .get_session(session_id)?
+            .ok_or_else(|| "Session not found".to_string())?;
+        let (cancellation, _active_run) = self.begin_active_run(session_id)?;
+        let _session_run = self.session_service.acquire_run(session_id)?;
+
         emit_agent_event(
             &app,
             AgentUiEvent::Started {
@@ -358,13 +372,6 @@ impl AgentService {
 
         self.conversation_service
             .append_message(session_id, MessageRole::User, message)?;
-
-        let session = self
-            .session_service
-            .get_session(session_id)?
-            .ok_or_else(|| "Session not found".to_string())?;
-
-        let (cancellation, _active_run) = self.begin_active_run(session_id);
 
         self.refresh_provider(&session.provider).await;
 

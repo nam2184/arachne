@@ -495,7 +495,7 @@ export function SessionWorkspace() {
   const sessionPendingDeleteLabel = pendingDeleteSession
     ? pendingDeleteSession.parent_session_id
       ? chatDisplayTitle(pendingDeleteSession)
-      : pendingDeleteSession.directory
+      : pendingDeleteSession.source_directory
     : null;
   const configuringLoop = configuringLoopId ? loops.get(configuringLoopId) ?? null : null;
 
