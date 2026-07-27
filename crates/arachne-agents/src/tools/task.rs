@@ -103,12 +103,12 @@ pub async fn run_async(call: &ToolCall, runtime: ToolRuntime) -> ToolResult {
     );
 
     if background {
-        spawn_background(caller.clone(), child_id.clone(), prompt, runtime);
-        return success(
+        runtime
+            .subagent_registry
+            .complete_child(&caller.id, &child_id);
+        return failure(
             "task",
-            format!(
-                "{envelope_open}<task_result>Background subagent started. You will see its result in the next turn.</task_result>\n</task>"
-            ),
+            "background tasks are disabled while subagents share the parent worktree".to_string(),
         );
     }
 
@@ -136,24 +136,6 @@ pub async fn run_async(call: &ToolCall, runtime: ToolRuntime) -> ToolResult {
         escape_for_envelope(&outcome.text)
     );
     success_or_failure("task", outcome.success, body, outcome.error)
-}
-
-fn spawn_background(parent: AgentSession, child_id: String, prompt: String, runtime: ToolRuntime) {
-    let parent_id = parent.id.clone();
-    let registry = Arc::clone(&runtime.subagent_registry);
-    tokio::spawn(async move {
-        let outcome = run_child_foreground(child_id.clone(), prompt, runtime, parent).await;
-        registry.push_completion(
-            &parent_id,
-            ChildCompletion {
-                child_session_id: child_id.clone(),
-                kind: ChildKind::Task,
-                text: outcome.text,
-                success: outcome.success,
-            },
-        );
-        registry.complete_child(&parent_id, &child_id);
-    });
 }
 
 struct ChildOutcome {

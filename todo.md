@@ -9,7 +9,7 @@
 Today the OpenAI provider (which is what "Codex" auth uses — note the `codex_cli_simplified_flow=true` and `id_token_add_organizations=true` extra params in `ProviderOAuthConfig`) supports exactly **one OAuth session per provider name** in `ProviderAuthState`:
 
 ```rust
-// agents/src/database/repositories.rs (ProviderAuthState)
+// crates/arachne-agents/src/database/repositories.rs (ProviderAuthState)
 pub access_token: Option<String>,
 pub refresh_token: Option<String>,
 pub account_id: Option<String>,
@@ -62,7 +62,7 @@ Replace `ProviderAuthState`'s token fields for OAuth providers with a foreign re
 
 ### Rust layer
 
-- New `agents/src/provider_oauth_profiles.rs`:
+- New `crates/arachne-agents/src/provider_oauth_profiles.rs`:
   - `ProviderOAuthProfile` struct (serde, sqlx)
   - `ProviderOAuthProfileRepository` (CRUD + `set_active(provider_name, profile_id)`)
 - Extend `ProviderOAuthCoordinator` with optional `profile_label: Option<String>` arg to `start()`; on `complete()`, create the profile row with that label.
@@ -85,7 +85,7 @@ Replace `ProviderAuthState`'s token fields for OAuth providers with a foreign re
 
 ### Migration
 
-- `agents/migrations/<ts>_oauth_profiles.sql` creates the table.
+- `crates/arachne-agents/migrations/<ts>_oauth_profiles.sql` creates the table.
 - One-time data migration: if a `provider_auth_states` row exists for `openai` with non-empty OAuth tokens, copy into a new profile named "Default" and set it active. Then keep `provider_auth_states` for the api_key path only.
 
 ## Tasks
@@ -151,14 +151,14 @@ Replace `ProviderAuthState`'s token fields for OAuth providers with a foreign re
 ## Files expected to change
 
 ```
-agents/migrations/<ts>_oauth_profiles.sql            (new)
-agents/src/database/repositories.rs                  (new repo)
-agents/src/database/mod.rs                           (re-export)
-agents/src/provider_oauth.rs                         (accept label)
-agents/src/provider_oauth_profiles.rs                (new)
-agents/src/provider_service.rs                       (new methods, OAuth lookup)
-agents/src/lib.rs                                    (re-export)
-agents/src/domain.rs                                 (struct, if shared)
+crates/arachne-agents/migrations/<ts>_oauth_profiles.sql (new)
+crates/arachne-agents/src/database/repositories.rs       (new repo)
+crates/arachne-agents/src/database/mod.rs                (re-export)
+crates/arachne-agents/src/provider_oauth.rs              (accept label)
+crates/arachne-agents/src/provider_oauth_profiles.rs     (new)
+crates/arachne-agents/src/provider_service.rs            (new methods, OAuth lookup)
+crates/arachne-agents/src/lib.rs                         (re-export)
+crates/arachne-agents/src/domain.rs                      (struct, if shared)
 desktop/app/layout/components/SettingsPage.tsx       (UI rewrite)
 desktop/app/layout/components/CodexAccountSwitcher.tsx  (new)
 desktop/lib/tauri/commands.ts                        (new commands)

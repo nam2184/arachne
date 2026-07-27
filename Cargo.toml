@@ -1,5 +1,5 @@
 [workspace]
-members = ["agents", "src-tauri"]
+members = ["crates/arachne-agents", "crates/arachne-cli", "src-tauri"]
 resolver = "2"
 
 # Release profile tuned for the bundled Tauri binary.

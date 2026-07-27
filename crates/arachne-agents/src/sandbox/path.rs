@@ -8,21 +8,31 @@ use std::path::{Component, Path, PathBuf};
 /// segment that the user-supplied path lacks. Stripping it once
 /// at canonicalization keeps both sides comparable.
 pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let original = path.clone();
     let mut components = path.components();
     let mut stripped: PathBuf = PathBuf::new();
     let mut consumed_prefix = false;
     while let Some(component) = components.next() {
         match component {
             Component::Prefix(prefix) => {
-                // Skip verbatim prefixes entirely. Keep drive
-                // letters and root prefixes (Component::RootDir)
-                // intact.
                 let kind = prefix.kind();
                 use std::path::Prefix::*;
                 match kind {
-                    Verbatim(_) | VerbatimDisk(_) | VerbatimUNC(_, _) => {
+                    VerbatimDisk(drive) => {
+                        stripped.push(format!("{}:", drive as char));
                         consumed_prefix = true;
                     }
+                    VerbatimUNC(server, share) => {
+                        let mut unc = std::ffi::OsString::from(r"\\");
+                        unc.push(server);
+                        unc.push(r"\");
+                        unc.push(share);
+                        stripped.push(unc);
+                        consumed_prefix = true;
+                    }
+                    // Arbitrary verbatim device paths have no safe non-verbatim
+                    // equivalent. Preserve them rather than dropping their root.
+                    Verbatim(_) => return original,
                     _ => {
                         // Component::Prefix already carries the
                         // drive or device-ns prefix — push it

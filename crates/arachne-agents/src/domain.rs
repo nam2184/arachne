@@ -114,6 +114,10 @@ pub struct AgentMemory {
 pub struct AgentSession {
     pub id: String,
     pub project_id: String,
+    /// User-selected directory in the source checkout.
+    #[serde(default)]
+    pub source_directory: String,
+    /// Effective runtime directory, normally the matching path in a session worktree.
     pub directory: String,
     pub provider: String,
     pub model: String,
@@ -122,13 +126,19 @@ pub struct AgentSession {
     pub summary_json: Option<String>,
     pub parent_session_id: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// Set on every write that touches the session (e.g. `append_message`).
+    /// `None` for rows that pre-date the column — the 20260727 migration in
+    /// `Database::init` backfills these to `created_at`.
+    pub last_edited_at: Option<DateTime<Utc>>,
 }
 
 impl AgentSession {
     pub fn new(project_id: String, directory: String, provider: String, model: String) -> Self {
+        let now = Utc::now();
         Self {
             id: Uuid::new_v4().to_string(),
             project_id,
+            source_directory: directory.clone(),
             directory,
             provider,
             model,
@@ -136,7 +146,8 @@ impl AgentSession {
             group_id: None,
             summary_json: None,
             parent_session_id: None,
-            created_at: Utc::now(),
+            created_at: now,
+            last_edited_at: Some(now),
         }
     }
 
@@ -151,9 +162,11 @@ impl AgentSession {
         provider: String,
         model: String,
     ) -> Self {
+        let now = Utc::now();
         Self {
             id: Uuid::new_v4().to_string(),
             project_id: parent.project_id.clone(),
+            source_directory: parent.source_directory.clone(),
             directory,
             provider,
             model,
@@ -161,7 +174,8 @@ impl AgentSession {
             group_id: None,
             summary_json: None,
             parent_session_id: Some(parent.id.clone()),
-            created_at: Utc::now(),
+            created_at: now,
+            last_edited_at: Some(now),
         }
     }
 }

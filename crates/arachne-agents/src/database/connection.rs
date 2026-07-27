@@ -26,6 +26,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS agent_sessions (
                 id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL,
+                source_directory TEXT NOT NULL DEFAULT '',
                 directory TEXT NOT NULL,
                 provider TEXT NOT NULL,
                 model TEXT NOT NULL,
@@ -33,6 +34,7 @@ impl Database {
                 summary_json TEXT,
                 parent_session_id TEXT,
                 created_at TEXT NOT NULL,
+                last_edited_at TEXT,
                 FOREIGN KEY (project_id) REFERENCES projects(id)
             );
 
@@ -113,6 +115,10 @@ impl Database {
             [],
         );
         let _ = self.conn.execute(
+            "ALTER TABLE agent_sessions ADD COLUMN source_directory TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = self.conn.execute(
             "ALTER TABLE agent_sessions ADD COLUMN provider TEXT NOT NULL DEFAULT 'anthropic'",
             [],
         );
@@ -131,6 +137,14 @@ impl Database {
         let _ = self
             .conn
             .execute("ALTER TABLE agent_sessions ADD COLUMN title TEXT", []);
+        // Pinned to `last_edited_at` so callers can `ORDER BY last_edited_at DESC`
+        // for the "what did I just touch?" use case. NULL = never touched since
+        // the column existed. The 20260727 migration below backfills from
+        // `created_at` so existing rows don't all cluster at NULL.
+        let _ = self.conn.execute(
+            "ALTER TABLE agent_sessions ADD COLUMN last_edited_at TEXT",
+            [],
+        );
         let _ = self.conn.execute(
             "ALTER TABLE provider_configs ADD COLUMN protocol TEXT NOT NULL DEFAULT 'openai'",
             [],
@@ -176,6 +190,7 @@ impl Database {
             "
             CREATE INDEX IF NOT EXISTS idx_sessions_project ON agent_sessions(project_id);
             CREATE INDEX IF NOT EXISTS idx_sessions_parent ON agent_sessions(parent_session_id);
+            CREATE INDEX IF NOT EXISTS idx_sessions_last_edited ON agent_sessions(last_edited_at);
             CREATE INDEX IF NOT EXISTS idx_session_groups_session ON session_group_sessions(session_id);
             CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
             CREATE INDEX IF NOT EXISTS idx_memory_project ON memory(project_id);
@@ -185,7 +200,54 @@ impl Database {
         ).map_err(|e| e.to_string())?;
 
         self.migrate_session_directories_to_canonical()?;
+        self.conn
+            .execute(
+                "UPDATE agent_sessions SET source_directory = directory WHERE source_directory = ''",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        self.migrate_backfill_last_edited_at()?;
 
+        Ok(())
+    }
+
+    /// Backfill `last_edited_at` for rows that pre-date the column. Use
+    /// `created_at` so historical `--sort recent` ordering stays useful; new
+    /// rows get `last_edited_at = created_at` at insert time.
+    fn migrate_backfill_last_edited_at(&self) -> Result<(), String> {
+        const MIGRATION_ID: &str = "20260727_session_last_edited_at";
+        let already_applied: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE id = ?1)",
+                [MIGRATION_ID],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if already_applied {
+            return Ok(());
+        }
+
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE agent_sessions SET last_edited_at = created_at WHERE last_edited_at IS NULL",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES (?1, datetime('now'))",
+                [MIGRATION_ID],
+            )
+            .map_err(|e| e.to_string())?;
+
+        tracing::info!(
+            migration = MIGRATION_ID,
+            rows_backfilled = updated,
+            "backfilled last_edited_at for pre-existing sessions"
+        );
         Ok(())
     }
 
@@ -246,8 +308,14 @@ impl Database {
                 continue;
             }
             let result = self.conn.execute(
-                "UPDATE agent_sessions SET directory = ?1 WHERE id = ?2",
-                rusqlite::params![canonical, id],
+                "UPDATE agent_sessions
+                 SET directory = ?1,
+                     source_directory = CASE
+                         WHEN source_directory = '' OR source_directory = ?2 THEN ?1
+                         ELSE source_directory
+                     END
+                 WHERE id = ?3",
+                rusqlite::params![canonical, raw, id],
             );
             match result {
                 Ok(_) => {

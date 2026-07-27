@@ -9,7 +9,9 @@ use crate::{Message, MessageRole};
 
 pub struct ConversationService {
     base_dir: PathBuf,
+    db_path: Option<PathBuf>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    activity_touches: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -57,13 +59,23 @@ struct SessionDiffFile {
 
 impl ConversationService {
     pub fn new(base_dir: PathBuf) -> Arc<Self> {
+        Self::new_inner(base_dir, None)
+    }
+
+    pub fn new_with_db(base_dir: PathBuf, db_path: PathBuf) -> Arc<Self> {
+        Self::new_inner(base_dir, Some(db_path))
+    }
+
+    fn new_inner(base_dir: PathBuf, db_path: Option<PathBuf>) -> Arc<Self> {
         if let Some(parent) = base_dir.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::create_dir_all(&base_dir);
         Arc::new(Self {
             base_dir,
+            db_path,
             locks: Mutex::new(HashMap::new()),
+            activity_touches: Mutex::new(HashMap::new()),
         })
     }
 
@@ -105,6 +117,7 @@ impl ConversationService {
         let mut ui_conv = self.read_ui_conversation(session_id)?;
         ui_conv.messages.push(message);
         self.write_ui_conversation(session_id, &ui_conv)?;
+        self.touch_session(session_id);
 
         Ok(message_id)
     }
@@ -126,6 +139,7 @@ impl ConversationService {
         let mut ui_conv = self.read_ui_conversation(session_id)?;
         ui_conv.messages.push(message);
         self.write_ui_conversation(session_id, &ui_conv)?;
+        self.touch_session(session_id);
 
         Ok(message_id)
     }
@@ -182,6 +196,7 @@ impl ConversationService {
             ui_conv.messages.push(message);
         }
         self.write_ui_conversation(session_id, &ui_conv)?;
+        self.touch_session(session_id);
 
         Ok(())
     }
@@ -211,9 +226,7 @@ impl ConversationService {
         self.write_session_diff_with_snapshot(session_id, message_id, diff, None)
     }
 
-    /// Record the per-turn file diff plus the post-turn snapshot hash. The
-    /// hash is the bridge that lets the session runner compute the next
-    /// turn's diff without re-snapshotting the entire worktree.
+    /// Record the per-turn file diff and the post-turn tree used to produce it.
     pub fn write_session_diff_with_snapshot(
         &self,
         session_id: &str,
@@ -233,14 +246,9 @@ impl ConversationService {
             snapshot_hash,
             diff,
         });
-        self.write_session_diff_file(session_id, &file)
-    }
-
-    /// Return the post-turn snapshot hash recorded for the most recent
-    /// turn. Used to compute the next turn's diff.
-    pub fn latest_snapshot_hash(&self, session_id: &str) -> Result<Option<String>, String> {
-        let file = self.read_session_diff_file(session_id)?;
-        Ok(file.turns.last().and_then(|t| t.snapshot_hash.clone()))
+        self.write_session_diff_file(session_id, &file)?;
+        self.touch_session(session_id);
+        Ok(())
     }
 
     pub fn get_session_diff(
@@ -338,7 +346,9 @@ impl ConversationService {
         ui_conv.messages.push(checkpoint);
 
         self.write_ai_conversation(session_id, &ai_conv)?;
-        self.write_ui_conversation(session_id, &ui_conv)
+        self.write_ui_conversation(session_id, &ui_conv)?;
+        self.touch_session(session_id);
+        Ok(())
     }
 
     pub fn delete_conversation(&self, session_id: &str) -> Result<(), String> {
@@ -465,6 +475,31 @@ impl ConversationService {
     fn acquire_lock(&self, lock_path: &Path) -> Result<LockGuard, String> {
         LockGuard::acquire(lock_path)
     }
+
+    fn touch_session(&self, session_id: &str) {
+        let Some(db_path) = self.db_path.as_ref() else {
+            return;
+        };
+        {
+            let mut touches = self.activity_touches.lock();
+            if touches
+                .get(session_id)
+                .is_some_and(|last| last.elapsed() < std::time::Duration::from_secs(1))
+            {
+                return;
+            }
+            touches.insert(session_id.to_string(), std::time::Instant::now());
+        }
+        let result = crate::database::Database::new(db_path.clone())
+            .map_err(|error| error.to_string())
+            .and_then(|db| {
+                db.init()?;
+                crate::database::SessionRepository::touch(&db, session_id)
+            });
+        if let Err(error) = result {
+            tracing::warn!(session_id, error, "failed to update session activity time");
+        }
+    }
 }
 
 impl From<Message> for ConversationMessage {
@@ -522,4 +557,48 @@ impl Drop for LockGuard {
 
 pub fn create_conversation_service(base_dir: PathBuf) -> Arc<ConversationService> {
     ConversationService::new(base_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AgentSession, Database, Project, ProjectRepository, SessionRepository};
+
+    #[test]
+    fn message_writes_touch_session_activity() {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("arachne.sqlite");
+        let db = Database::new(db_path.clone()).unwrap();
+        db.init().unwrap();
+        let project = Project {
+            id: "p".to_string(),
+            path: root.path().to_string_lossy().to_string(),
+            name: "project".to_string(),
+            tech_stack: vec![],
+            created_at: chrono::Utc::now(),
+        };
+        ProjectRepository::insert(&db, &project).unwrap();
+        let mut session = AgentSession::new(
+            project.id,
+            project.path,
+            "test".to_string(),
+            "test".to_string(),
+        );
+        let old = chrono::Utc::now() - chrono::Duration::days(1);
+        session.created_at = old;
+        session.last_edited_at = Some(old);
+        SessionRepository::insert(&db, &session).unwrap();
+
+        let conversations =
+            ConversationService::new_with_db(root.path().join("conversations"), db_path);
+        conversations.create_conversation(&session.id).unwrap();
+        conversations
+            .append_message(&session.id, MessageRole::User, "hello".to_string())
+            .unwrap();
+
+        let updated = SessionRepository::find_by_id(&db, &session.id)
+            .unwrap()
+            .unwrap();
+        assert!(updated.last_edited_at.unwrap() > old);
+    }
 }

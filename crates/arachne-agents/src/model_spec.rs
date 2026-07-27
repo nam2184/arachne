@@ -43,7 +43,7 @@ impl ModelRegistry {
     }
 
     pub fn from_embedded_json() -> Self {
-        let raw = include_str!("../../config/provider-models.json");
+        let raw = include_str!("../../../config/provider-models.json");
         match serde_json::from_str::<ProviderSpecFile>(raw) {
             Ok(file) => {
                 let mut specs = HashMap::new();

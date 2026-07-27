@@ -11,6 +11,7 @@ export interface SessionGroup {
 export interface AgentSession {
   id: string;
   project_id: string;
+  source_directory: string;
   directory: string;
   provider: string;
   model: string;
@@ -18,6 +19,7 @@ export interface AgentSession {
   group_id?: string;
   parent_session_id?: string | null;
   created_at: string;
+  last_edited_at?: string | null;
 }
 
 export interface ProviderConfig {

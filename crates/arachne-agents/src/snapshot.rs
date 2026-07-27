@@ -53,7 +53,7 @@ impl SnapshotService {
 
     pub fn track(&self, session: &AgentSession) -> Option<String> {
         let state = SnapshotState::new(&self.base_dir, session);
-        if !state.worktree.join(".git").exists() {
+        if !is_git_worktree(&state.worktree) {
             return None;
         }
         let lock = self.locks.lock_for(&state.worktree);
@@ -84,6 +84,20 @@ impl SnapshotService {
             }
         }
     }
+
+    pub fn contains_tree(&self, session: &AgentSession, hash: &str) -> bool {
+        SnapshotState::new(&self.base_dir, session)
+            .git(["cat-file", "-e", &format!("{hash}^{{tree}}")])
+            .is_ok()
+    }
+
+    pub fn delete_session(&self, session: &AgentSession) -> Result<(), String> {
+        let path = self.base_dir.join(&session.project_id).join(&session.id);
+        if path.exists() {
+            std::fs::remove_dir_all(path).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -102,19 +116,40 @@ impl SnapshotLocks {
 struct SnapshotState {
     git_dir: PathBuf,
     worktree: PathBuf,
+    migration_error: Option<String>,
 }
 
 impl SnapshotState {
     fn new(base_dir: &Path, session: &AgentSession) -> Self {
+        let git_dir = base_dir.join(&session.project_id).join(&session.id);
+        let legacy = legacy_repo_path(base_dir, session);
+        let migration_error = if !git_dir.exists() && legacy.exists() {
+            if let Err(error) = copy_legacy_repo(&legacy, &git_dir) {
+                tracing::warn!(
+                    session_id = %session.id,
+                    from = %legacy.display(),
+                    to = %git_dir.display(),
+                    error = %error,
+                    "failed to copy legacy snapshot repository"
+                );
+                Some(error)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Self {
-            git_dir: base_dir
-                .join(&session.project_id)
-                .join(hash_path(&session.directory)),
+            git_dir,
             worktree: PathBuf::from(&session.directory),
+            migration_error,
         }
     }
 
     fn ensure_repo(&self) -> Result<(), String> {
+        if let Some(error) = self.migration_error.as_ref() {
+            return Err(format!("legacy snapshot migration failed: {error}"));
+        }
         if self.git_dir.join("HEAD").exists() {
             return Ok(());
         }
@@ -324,14 +359,66 @@ fn status_from_code(code: &str) -> DiffStatus {
     }
 }
 
-fn hash_path(path: &str) -> String {
-    let mut hasher = DefaultHasher::new();
-    path.hash(&mut hasher);
-    format!("{:x}", hasher.finish())
-}
-
 fn snapshot_lock_key(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn legacy_repo_path(base_dir: &Path, session: &AgentSession) -> PathBuf {
+    let mut hasher = DefaultHasher::new();
+    session.directory.hash(&mut hasher);
+    base_dir
+        .join(&session.project_id)
+        .join(format!("{:x}", hasher.finish()))
+}
+
+fn copy_legacy_repo(from: &Path, to: &Path) -> Result<(), String> {
+    let parent = to
+        .parent()
+        .ok_or_else(|| format!("snapshot path has no parent: {}", to.display()))?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let temporary = parent.join(format!(
+        ".{}.migrating-{}",
+        to.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("snapshot"),
+        uuid::Uuid::new_v4()
+    ));
+    copy_directory(from, &temporary).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&temporary);
+    })?;
+    std::fs::rename(&temporary, to).map_err(|error| {
+        let _ = std::fs::remove_dir_all(&temporary);
+        error.to_string()
+    })
+}
+
+fn copy_directory(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|error| error.to_string())?;
+    for entry in std::fs::read_dir(from).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        let destination = to.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_directory(&entry.path(), &destination)?;
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), destination).map_err(|error| error.to_string())?;
+        } else {
+            return Err(format!(
+                "legacy snapshot contains unsupported entry: {}",
+                entry.path().display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_git_worktree(path: &Path) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 fn nul_list(files: &[String]) -> String {
@@ -349,6 +436,7 @@ mod tests {
         AgentSession {
             id: "s".to_string(),
             project_id: "p".to_string(),
+            source_directory: dir.display().to_string(),
             directory: dir.display().to_string(),
             provider: "test".to_string(),
             model: "test".to_string(),
@@ -357,6 +445,7 @@ mod tests {
             summary_json: None,
             parent_session_id: None,
             created_at: Utc::now(),
+            last_edited_at: Some(Utc::now()),
         }
     }
 
@@ -379,5 +468,58 @@ mod tests {
         assert_eq!(diff[0].file, "hello.txt");
         assert_eq!(diff[0].status, DiffStatus::Added);
         assert!(diff[0].patch.as_deref().unwrap_or_default().contains("+hi"));
+        assert!(snapshots.path().join("p/s/HEAD").exists());
+    }
+
+    #[test]
+    fn tracks_a_directory_nested_inside_a_worktree() {
+        let worktree = tempfile::tempdir().unwrap();
+        Command::new("git")
+            .arg("init")
+            .current_dir(worktree.path())
+            .output()
+            .unwrap();
+        let nested = worktree.path().join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let snapshots = tempfile::tempdir().unwrap();
+        let service = SnapshotService::new(snapshots.path().to_path_buf());
+        let session = session(&nested);
+
+        let before = service.track(&session).unwrap();
+        std::fs::write(nested.join("hello.txt"), "hi\n").unwrap();
+        let after = service.track(&session).unwrap();
+        let diff = service.diff_full(&session, &before, &after);
+
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].file, "hello.txt");
+    }
+
+    #[test]
+    fn legacy_repository_is_copied_for_each_session() {
+        let worktree = tempfile::tempdir().unwrap();
+        Command::new("git")
+            .arg("init")
+            .current_dir(worktree.path())
+            .output()
+            .unwrap();
+        let snapshots = tempfile::tempdir().unwrap();
+        let service = SnapshotService::new(snapshots.path().to_path_buf());
+        let mut original = session(worktree.path());
+        original.id = "original".to_string();
+        let hash = service.track(&original).unwrap();
+        let legacy = legacy_repo_path(snapshots.path(), &original);
+        std::fs::rename(snapshots.path().join("p/original"), &legacy).unwrap();
+
+        let mut first = original.clone();
+        first.id = "first".to_string();
+        let mut second = original;
+        second.id = "second".to_string();
+
+        assert!(service.contains_tree(&first, &hash));
+        assert!(service.contains_tree(&second, &hash));
+        assert!(legacy.exists());
+        service.delete_session(&first).unwrap();
+        assert!(legacy.exists());
+        assert!(service.contains_tree(&second, &hash));
     }
 }

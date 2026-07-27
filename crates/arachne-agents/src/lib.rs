@@ -21,6 +21,7 @@ pub mod sessions;
 pub mod snapshot;
 pub mod ssrf;
 pub mod tools;
+pub mod worktree;
 
 pub use config::*;
 pub use context::*;
@@ -41,3 +42,4 @@ pub use sessions::{
     ConversationService, SessionService, SessionTurnDiff,
 };
 pub use snapshot::{DiffStatus, SessionFileDiff, SnapshotService};
+pub use worktree::{ProvisionedWorktree, WorktreeService};

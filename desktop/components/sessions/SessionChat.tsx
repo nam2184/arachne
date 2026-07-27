@@ -496,7 +496,7 @@ export function SessionChat({
     ? commandHints.filter((hint) => hint.name.startsWith(commandQuery))
     : [];
 
-  const directoryName = rootSession.directory.split(/[\\/]/).filter(Boolean).pop() ?? rootSession.directory;
+  const directoryName = rootSession.source_directory.split(/[\\/]/).filter(Boolean).pop() ?? rootSession.source_directory;
   const showChatSidebar = isFloating;
   const showDiffPane = !isFloating && diffs.length > 0;
   const isDiffPaneCollapsed = diffPaneWidth === 0;

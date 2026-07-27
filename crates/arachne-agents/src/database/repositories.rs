@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use rusqlite::params;
+use rusqlite::{params, Connection};
 
 use crate::database::connection::Database;
 use crate::{
@@ -93,23 +93,7 @@ pub struct SessionRepository;
 
 impl SessionRepository {
     pub fn insert(db: &Database, session: &AgentSession) -> Result<(), String> {
-        db.connection()
-            .execute(
-                "INSERT INTO agent_sessions (id, project_id, directory, provider, model, title, summary_json, parent_session_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    session.id,
-                    session.project_id,
-                    session.directory,
-                    session.provider,
-                    session.model,
-                    session.title,
-                    session.summary_json,
-                    session.parent_session_id,
-                    session.created_at.to_rfc3339()
-                ],
-            )
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        insert_session(db.connection(), session)
     }
 
     pub fn list(db: &Database) -> Result<Vec<AgentSession>, String> {
@@ -123,7 +107,9 @@ impl SessionRepository {
                            (SELECT group_id FROM session_group_sessions WHERE session_id = s.id LIMIT 1),
                            (SELECT group_id FROM session_group_sessions WHERE session_id = s.parent_session_id LIMIT 1)
                        ) AS group_id,
-                       s.title
+                       s.title,
+                       s.last_edited_at,
+                       s.source_directory
                 FROM agent_sessions s
                 ",
             )
@@ -131,6 +117,39 @@ impl SessionRepository {
 
         let sessions = stmt
             .query_map([], |row| session_from_row(row))
+            .map_err(|e| e.to_string())?
+            .filter_map(|row| row.ok())
+            .collect();
+
+        Ok(sessions)
+    }
+
+    /// Same as `list` but orders by `last_edited_at DESC NULLS LAST` so the
+    /// most-recently-touched session comes first. Drives `arachne session ls
+    /// --sort recent`.
+    pub fn list_recent(db: &Database, limit: i64) -> Result<Vec<AgentSession>, String> {
+        let mut stmt = db
+            .connection()
+            .prepare(
+                "
+                SELECT s.id, s.project_id, s.directory, s.provider, s.model, s.created_at,
+                       s.parent_session_id, s.summary_json,
+                       COALESCE(
+                           (SELECT group_id FROM session_group_sessions WHERE session_id = s.id LIMIT 1),
+                           (SELECT group_id FROM session_group_sessions WHERE session_id = s.parent_session_id LIMIT 1)
+                       ) AS group_id,
+                       s.title,
+                       s.last_edited_at,
+                       s.source_directory
+                FROM agent_sessions s
+                ORDER BY s.last_edited_at DESC NULLS LAST, s.created_at DESC
+                LIMIT ?1
+                ",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let sessions = stmt
+            .query_map(params![limit], |row| session_from_row(row))
             .map_err(|e| e.to_string())?
             .filter_map(|row| row.ok())
             .collect();
@@ -149,7 +168,9 @@ impl SessionRepository {
                            (SELECT group_id FROM session_group_sessions WHERE session_id = s.id LIMIT 1),
                            (SELECT group_id FROM session_group_sessions WHERE session_id = s.parent_session_id LIMIT 1)
                        ) AS group_id,
-                       s.title
+                       s.title,
+                       s.last_edited_at,
+                       s.source_directory
                 FROM agent_sessions s
                 WHERE s.id = ?1
                 ",
@@ -172,7 +193,9 @@ impl SessionRepository {
                            (SELECT group_id FROM session_group_sessions WHERE session_id = s.id LIMIT 1),
                            (SELECT group_id FROM session_group_sessions WHERE session_id = s.parent_session_id LIMIT 1)
                        ) AS group_id,
-                       s.title
+                       s.title,
+                       s.last_edited_at,
+                       s.source_directory
                 FROM agent_sessions s
                 WHERE s.project_id = ?1
                 ",
@@ -203,10 +226,12 @@ impl SessionRepository {
                            (SELECT group_id FROM session_group_sessions WHERE session_id = s.id LIMIT 1),
                            (SELECT group_id FROM session_group_sessions WHERE session_id = s.parent_session_id LIMIT 1)
                        ) AS group_id,
-                       s.title
+                       s.title,
+                       s.last_edited_at,
+                       s.source_directory
                 FROM agent_sessions s
                 WHERE s.project_id = ?1
-                  AND s.directory = ?2
+                  AND s.source_directory = ?2
                   AND s.parent_session_id IS NULL
                 ORDER BY s.created_at ASC
                 LIMIT 1
@@ -270,7 +295,9 @@ impl SessionRepository {
                            (SELECT group_id FROM session_group_sessions WHERE session_id = s.id LIMIT 1),
                            (SELECT group_id FROM session_group_sessions WHERE session_id = s.parent_session_id LIMIT 1)
                        ) AS group_id,
-                       s.title
+                       s.title,
+                       s.last_edited_at,
+                       s.source_directory
                 FROM agent_sessions s
                 WHERE s.parent_session_id = ?1
                 ORDER BY s.created_at ASC
@@ -293,8 +320,8 @@ impl SessionRepository {
     ) -> Result<(), String> {
         db.connection()
             .execute(
-                "UPDATE agent_sessions SET provider = ?1, model = ?2 WHERE id = ?3",
-                params![provider, model, id],
+                "UPDATE agent_sessions SET provider = ?1, model = ?2, last_edited_at = ?3 WHERE id = ?4",
+                params![provider, model, Utc::now().to_rfc3339(), id],
             )
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -307,8 +334,8 @@ impl SessionRepository {
     ) -> Result<(), String> {
         db.connection()
             .execute(
-                "UPDATE agent_sessions SET summary_json = ?1 WHERE id = ?2",
-                params![summary_json, id],
+                "UPDATE agent_sessions SET summary_json = ?1, last_edited_at = ?2 WHERE id = ?3",
+                params![summary_json, Utc::now().to_rfc3339(), id],
             )
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -317,8 +344,8 @@ impl SessionRepository {
     pub fn update_title(db: &Database, id: &str, title: Option<&str>) -> Result<(), String> {
         db.connection()
             .execute(
-                "UPDATE agent_sessions SET title = ?1 WHERE id = ?2",
-                params![title, id],
+                "UPDATE agent_sessions SET title = ?1, last_edited_at = ?2 WHERE id = ?3",
+                params![title, Utc::now().to_rfc3339(), id],
             )
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -338,19 +365,145 @@ impl SessionRepository {
             .map_err(|e| e.to_string())
     }
 
-    pub fn delete(db: &Database, id: &str) -> Result<(), String> {
-        db.connection()
+    pub fn convert_to_root_with_chat(
+        db: &Database,
+        original: &AgentSession,
+        root: &AgentSession,
+        chat: &AgentSession,
+        original_title: Option<&str>,
+    ) -> Result<(), String> {
+        let transaction = db
+            .connection()
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        insert_session(&transaction, root)?;
+        transaction
+            .execute(
+                "UPDATE session_group_sessions SET session_id = ?1 WHERE session_id = ?2",
+                params![root.id, original.id],
+            )
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "UPDATE agent_sessions SET parent_session_id = ?1, title = ?2 WHERE id = ?3",
+                params![root.id, original_title, original.id],
+            )
+            .map_err(|error| error.to_string())?;
+        insert_session(&transaction, chat)?;
+        transaction.commit().map_err(|error| error.to_string())
+    }
+
+    pub fn rollback_chat_creation(
+        db: &Database,
+        chat_id: &str,
+        original: Option<&AgentSession>,
+        root_id: &str,
+    ) -> Result<(), String> {
+        let transaction = db
+            .connection()
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "DELETE FROM messages WHERE session_id = ?1",
+                params![chat_id],
+            )
+            .map_err(|error| error.to_string())?;
+        transaction
             .execute(
                 "DELETE FROM session_group_sessions WHERE session_id = ?1",
-                params![id],
+                params![chat_id],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute("DELETE FROM agent_sessions WHERE id = ?1", params![chat_id])
+            .map_err(|error| error.to_string())?;
+        if let Some(original) = original {
+            transaction
+                .execute(
+                    "UPDATE agent_sessions SET parent_session_id = NULL, title = ?1 WHERE id = ?2",
+                    params![original.title, original.id],
+                )
+                .map_err(|error| error.to_string())?;
+            transaction
+                .execute(
+                    "UPDATE session_group_sessions SET session_id = ?1 WHERE session_id = ?2",
+                    params![original.id, root_id],
+                )
+                .map_err(|error| error.to_string())?;
+            transaction
+                .execute("DELETE FROM messages WHERE session_id = ?1", params![root_id])
+                .map_err(|error| error.to_string())?;
+            transaction
+                .execute("DELETE FROM agent_sessions WHERE id = ?1", params![root_id])
+                .map_err(|error| error.to_string())?;
+        }
+        transaction.commit().map_err(|error| error.to_string())
+    }
 
+    pub fn touch(db: &Database, id: &str) -> Result<(), String> {
         db.connection()
-            .execute("DELETE FROM agent_sessions WHERE id = ?1", params![id])
+            .execute(
+                "UPDATE agent_sessions SET last_edited_at = ?1 WHERE id = ?2",
+                params![Utc::now().to_rfc3339(), id],
+            )
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
+
+    pub fn delete(db: &Database, id: &str) -> Result<(), String> {
+        Self::delete_many(db, &[id.to_string()])
+    }
+
+    pub fn delete_many(db: &Database, ids: &[String]) -> Result<(), String> {
+        let transaction = db
+            .connection()
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        for id in ids {
+            transaction
+                .execute("DELETE FROM messages WHERE session_id = ?1", params![id])
+                .map_err(|error| error.to_string())?;
+            transaction
+                .execute(
+                    "DELETE FROM session_group_sessions WHERE session_id = ?1",
+                    params![id],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        for id in ids {
+            transaction
+                .execute("DELETE FROM agent_sessions WHERE id = ?1", params![id])
+                .map_err(|error| error.to_string())?;
+        }
+        transaction.commit().map_err(|error| error.to_string())
+    }
+}
+
+fn insert_session(connection: &Connection, session: &AgentSession) -> Result<(), String> {
+    let last_edited_at = session
+        .last_edited_at
+        .unwrap_or(session.created_at)
+        .to_rfc3339();
+    connection
+        .execute(
+            "INSERT INTO agent_sessions (id, project_id, source_directory, directory, provider, model, title, summary_json, parent_session_id, created_at, last_edited_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                session.id,
+                session.project_id,
+                session.source_directory,
+                session.directory,
+                session.provider,
+                session.model,
+                session.title,
+                session.summary_json,
+                session.parent_session_id,
+                session.created_at.to_rfc3339(),
+                last_edited_at
+            ],
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 pub struct SessionGroupRepository;
@@ -539,9 +692,11 @@ impl MessageRepository {
 fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSession> {
     let created_at: String = row.get(5)?;
     let parent_session_id: Option<String> = row.get(6)?;
+    let last_edited_at: Option<String> = row.get(10)?;
     Ok(AgentSession {
         id: row.get(0)?,
         project_id: row.get(1)?,
+        source_directory: row.get(11)?,
         directory: row.get(2)?,
         provider: row.get(3)?,
         model: row.get(4)?,
@@ -556,6 +711,10 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSession> {
         created_at: DateTime::parse_from_rfc3339(&created_at)
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now()),
+        last_edited_at: last_edited_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc)),
     })
 }
 
@@ -602,6 +761,7 @@ mod tests {
         AgentSession {
             id: id.to_string(),
             project_id: project_id.to_string(),
+            source_directory: "/tmp/work".to_string(),
             directory: "/tmp/work".to_string(),
             provider: "anthropic".to_string(),
             model: "claude-sonnet-4-20250514".to_string(),
@@ -610,6 +770,7 @@ mod tests {
             summary_json: None,
             parent_session_id: None,
             created_at: ts(2026, 1, 2, 12, 0, 0),
+            last_edited_at: Some(ts(2026, 1, 2, 12, 0, 0)),
         }
     }
 
@@ -727,6 +888,27 @@ mod tests {
         let found = SessionRepository::find_by_id(&db, "s1").unwrap().unwrap();
         assert_eq!(found.provider, "openai");
         assert_eq!(found.model, "gpt-4.1");
+    }
+
+    #[test]
+    fn session_touch_updates_last_edited_at() {
+        let (db, _guard) = test_db();
+        seed_project(&db);
+        SessionRepository::insert(&db, &sample_session("s1", "p1")).unwrap();
+        let before = SessionRepository::find_by_id(&db, "s1")
+            .unwrap()
+            .unwrap()
+            .last_edited_at
+            .unwrap();
+
+        SessionRepository::touch(&db, "s1").unwrap();
+
+        let after = SessionRepository::find_by_id(&db, "s1")
+            .unwrap()
+            .unwrap()
+            .last_edited_at
+            .unwrap();
+        assert!(after > before);
     }
 
     #[test]

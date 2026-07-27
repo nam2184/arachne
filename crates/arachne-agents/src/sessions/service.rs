@@ -3,13 +3,15 @@ use std::sync::Arc;
 
 use crate::database::{Database, ProjectRepository, SessionGroupRepository, SessionRepository};
 use crate::sandbox::path::strip_verbatim_prefix;
-use crate::{AgentSession, SessionGroup};
+use crate::{AgentSession, ConversationService, SessionGroup, SnapshotService, WorktreeService};
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CreatedSessionChat {
     pub root_session_id: String,
     pub chat_session_id: String,
     pub created_root_session_id: Option<String>,
+    converted_session: Option<AgentSession>,
+    lifecycle_guards: Vec<SessionRunGuard>,
 }
 
 /// Canonicalize session directories at the DB boundary so UI display,
@@ -22,14 +24,51 @@ pub(crate) fn canonicalize_directory(input: &str) -> PathBuf {
 
 pub struct SessionService {
     db_path: PathBuf,
+    data_dir: PathBuf,
+    worktree_service: Arc<WorktreeService>,
+    run_lock_dir: PathBuf,
+}
+
+#[derive(Debug)]
+pub struct SessionRunGuard {
+    _file: std::fs::File,
+}
+
+#[derive(Debug)]
+pub struct DeletedSessions {
+    pub sessions: Vec<AgentSession>,
+    pub cleanup_errors: Vec<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingSessionCleanup {
+    sessions: Vec<AgentSession>,
 }
 
 impl SessionService {
     pub fn new(db_path: PathBuf) -> Arc<Self> {
-        let service = Arc::new(Self { db_path });
+        let worktree_dir = db_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("worktrees");
+        let data_dir = db_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf();
+        let run_lock_dir = db_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("run-locks");
+        let service = Arc::new(Self {
+            db_path,
+            data_dir,
+            worktree_service: WorktreeService::new(worktree_dir),
+            run_lock_dir,
+        });
         if let Err(error) = service.db() {
             tracing::warn!("Failed to initialize session database: {}", error);
         }
+        service.retry_pending_cleanup();
         service
     }
 
@@ -89,15 +128,17 @@ impl SessionService {
             return Err("Project must exist before creating sessions".to_string());
         }
 
-        if let Some(parent_id) = parent.as_deref() {
-            let parent_session = SessionRepository::find_by_id(&db, parent_id)?
-                .ok_or_else(|| format!("parent session not found: {parent_id}"))?;
+        let _parent_guard = if let Some(parent_id) = parent.as_deref() {
+            let (parent_session, guard) = self.lock_session_root(parent_id)?;
             if parent_session.parent_session_id.is_some() {
                 return Err(
                     "persistent session chats can only be created under a root session".to_string(),
                 );
             }
-        }
+            Some(guard)
+        } else {
+            None
+        };
 
         // Validate the raw input first so the error preserves the user's path.
         let raw_path = PathBuf::from(&directory);
@@ -111,8 +152,16 @@ impl SessionService {
 
         let mut session = AgentSession::new(project_id, canonical, provider, model);
         session.parent_session_id = parent;
+        self.provision_session_worktree(&mut session)?;
         let id = session.id.clone();
-        SessionRepository::insert(&db, &session)?;
+        if let Err(error) = SessionRepository::insert(&db, &session) {
+            let cleanup = self.cleanup_unpersisted_session(&session);
+            return if cleanup.is_empty() {
+                Err(error)
+            } else {
+                Err(format!("{error}; cleanup: {}", cleanup.join("; ")))
+            };
+        }
         if session.parent_session_id.is_none() {
             if let Err(error) = self.refresh_session_summary(&id) {
                 tracing::warn!(session_id = %id, error = %error, "failed to generate routing summary");
@@ -146,66 +195,157 @@ impl SessionService {
 
     pub fn create_session_chat(&self, session_id: &str) -> Result<CreatedSessionChat, String> {
         let db = self.db()?;
-        let session = SessionRepository::find_by_id(&db, session_id)?
-            .ok_or_else(|| format!("session not found: {session_id}"))?;
+        let (session, root_guard) = self.lock_session_root(session_id)?;
+        let mut _lifecycle_guards = vec![root_guard];
 
-        let (root, converted_root_id) =
+        let (root, converted_session, chat_count, converted_title) =
             if let Some(parent_id) = session.parent_session_id.as_deref() {
                 let root = SessionRepository::find_by_id(&db, parent_id)?
                     .ok_or_else(|| format!("root session not found: {parent_id}"))?;
                 if root.parent_session_id.is_some() {
                     return Err("persistent chats cannot be nested below another chat".to_string());
                 }
-                (root, None)
+                let chat_count = SessionRepository::children_of(&db, &root.id)?.len();
+                (root, None, chat_count, None)
             } else {
                 let existing_chats = SessionRepository::children_of(&db, &session.id)?;
                 if existing_chats.is_empty() {
                     let mut new_root = AgentSession::new(
                         session.project_id.clone(),
-                        session.directory.clone(),
+                        session.source_directory.clone(),
                         session.provider.clone(),
                         session.model.clone(),
                     );
                     new_root.summary_json = session.summary_json.clone();
-                    let new_root_id = new_root.id.clone();
-                    SessionRepository::insert(&db, &new_root)?;
-                    SessionGroupRepository::replace_session(&db, &session.id, &new_root_id)?;
-                    SessionRepository::update_parent(&db, &session.id, Some(&new_root_id))?;
-                    if session
+                    _lifecycle_guards.push(self.acquire_run(&new_root.id)?);
+                    let converted_title = if session
                         .title
                         .as_deref()
                         .unwrap_or_default()
                         .trim()
                         .is_empty()
                     {
-                        SessionRepository::update_title(
-                            &db,
-                            &session.id,
-                            Some(&default_chat_title(1)),
-                        )?;
-                    }
-                    (new_root, Some(new_root_id))
+                        Some(default_chat_title(1))
+                    } else {
+                        session.title.clone()
+                    };
+                    (new_root, Some(session.clone()), 1, converted_title)
                 } else {
-                    (session.clone(), None)
+                    let chat_count = existing_chats.len();
+                    (session.clone(), None, chat_count, None)
                 }
             };
 
-        let chat_count = SessionRepository::children_of(&db, &root.id)?.len();
         let mut chat = AgentSession::child_of(
             &root,
-            root.directory.clone(),
+            root.source_directory.clone(),
             root.provider.clone(),
             root.model.clone(),
         );
         chat.title = Some(default_chat_title(chat_count + 1));
+        self.provision_session_worktree(&mut chat)?;
+        match self.acquire_run(&chat.id) {
+            Ok(guard) => _lifecycle_guards.push(guard),
+            Err(error) => {
+                let cleanup = self.cleanup_unpersisted_session(&chat);
+                return if cleanup.is_empty() {
+                    Err(error)
+                } else {
+                    Err(format!("{error}; cleanup: {}", cleanup.join("; ")))
+                };
+            }
+        }
+        let persist_result = if let Some(original) = converted_session.as_ref() {
+            SessionRepository::convert_to_root_with_chat(
+                &db,
+                original,
+                &root,
+                &chat,
+                converted_title.as_deref(),
+            )
+        } else {
+            SessionRepository::insert(&db, &chat)
+        };
+        if let Err(error) = persist_result {
+            let cleanup = self.cleanup_unpersisted_session(&chat);
+            return if cleanup.is_empty() {
+                Err(error)
+            } else {
+                Err(format!("{error}; cleanup: {}", cleanup.join("; ")))
+            };
+        }
         let chat_id = chat.id.clone();
-        SessionRepository::insert(&db, &chat)?;
+        let root_id = root.id.clone();
 
         Ok(CreatedSessionChat {
-            root_session_id: root.id,
+            root_session_id: root_id.clone(),
             chat_session_id: chat_id,
-            created_root_session_id: converted_root_id,
+            created_root_session_id: converted_session
+                .as_ref()
+                .map(|_| root_id),
+            converted_session,
+            lifecycle_guards: _lifecycle_guards,
         })
+    }
+
+    pub fn rollback_session_chat_creation(
+        &self,
+        created: CreatedSessionChat,
+    ) -> Result<(), String> {
+        let CreatedSessionChat {
+            root_session_id,
+            chat_session_id,
+            converted_session,
+            lifecycle_guards,
+            ..
+        } = created;
+        let _lifecycle_guards = lifecycle_guards;
+        let db = self.db()?;
+        let chat = SessionRepository::find_by_id(&db, &chat_session_id)?;
+        let root = if converted_session.is_some() {
+            SessionRepository::find_by_id(&db, &root_session_id)?
+        } else {
+            None
+        };
+        let cleanup_sessions = [chat, root].into_iter().flatten().collect::<Vec<_>>();
+        let cleanup_record = self.write_pending_cleanup(&chat_session_id, &cleanup_sessions)?;
+        SessionRepository::rollback_chat_creation(
+            &db,
+            &chat_session_id,
+            converted_session.as_ref(),
+            &root_session_id,
+        )?;
+        let errors = self.finish_pending_cleanup(&cleanup_record, &cleanup_sessions);
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        Ok(())
+    }
+
+    fn lock_session_root(
+        &self,
+        session_id: &str,
+    ) -> Result<(AgentSession, SessionRunGuard), String> {
+        loop {
+            let db = self.db()?;
+            let initial = SessionRepository::find_by_id(&db, session_id)?
+                .ok_or_else(|| format!("session not found: {session_id}"))?;
+            let root_id = initial
+                .parent_session_id
+                .as_deref()
+                .unwrap_or(&initial.id)
+                .to_string();
+            let guard = self.acquire_run(&root_id)?;
+            let current = SessionRepository::find_by_id(&db, session_id)?
+                .ok_or_else(|| format!("session not found: {session_id}"))?;
+            let current_root_id = current
+                .parent_session_id
+                .as_deref()
+                .unwrap_or(&current.id);
+            if current_root_id == root_id {
+                return Ok((current, guard));
+            }
+        }
     }
 
     pub fn get_session(&self, id: &str) -> Result<Option<AgentSession>, String> {
@@ -232,7 +372,223 @@ impl SessionService {
     }
 
     pub fn delete_session(&self, id: &str) -> Result<(), String> {
-        SessionRepository::delete(&self.db()?, id)
+        let deleted = self.delete_session_tree(id)?;
+        if deleted.cleanup_errors.is_empty() {
+            Ok(())
+        } else {
+            Err(deleted.cleanup_errors.join("; "))
+        }
+    }
+
+    pub fn delete_session_tree(&self, id: &str) -> Result<DeletedSessions, String> {
+        let primary_guard = self.acquire_run(id)?;
+        let db = self.db()?;
+        let Some(session) = SessionRepository::find_by_id(&db, id)? else {
+            return Ok(DeletedSessions {
+                sessions: Vec::new(),
+                cleanup_errors: Vec::new(),
+            });
+        };
+
+        let mut sessions = Vec::new();
+        let mut child_guards = Vec::new();
+        if session.parent_session_id.is_none() {
+            sessions = SessionRepository::children_of(&db, id)?;
+            let mut child_ids = sessions
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>();
+            child_ids.sort_unstable();
+            child_guards = child_ids
+                .into_iter()
+                .map(|session_id| self.acquire_run(session_id))
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+        sessions.push(session);
+        let _run_guards = (primary_guard, child_guards);
+
+        let ids = sessions
+            .iter()
+            .map(|session| session.id.clone())
+            .collect::<Vec<_>>();
+        let cleanup_record = self.write_pending_cleanup(id, &sessions)?;
+        if let Err(error) = SessionRepository::delete_many(&db, &ids) {
+            let _ = std::fs::remove_file(&cleanup_record);
+            return Err(error);
+        }
+
+        let cleanup_errors = self.finish_pending_cleanup(&cleanup_record, &sessions);
+        Ok(DeletedSessions {
+            sessions,
+            cleanup_errors,
+        })
+    }
+
+    pub fn acquire_run(&self, session_id: &str) -> Result<SessionRunGuard, String> {
+        if session_id.is_empty()
+            || !session_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(format!("invalid session id for run lock: {session_id}"));
+        }
+        std::fs::create_dir_all(&self.run_lock_dir).map_err(|error| error.to_string())?;
+        let path = self.run_lock_dir.join(format!("{session_id}.lock"));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&path)
+            .map_err(|error| error.to_string())?;
+        fs2::FileExt::try_lock_exclusive(&file)
+            .map_err(|_| format!("session already has an active run: {session_id}"))?;
+        Ok(SessionRunGuard { _file: file })
+    }
+
+    fn cleanup_session_artifacts(&self, session: &AgentSession) -> Vec<String> {
+        let mut errors = Vec::new();
+        if let Err(error) = self.worktree_service.remove(session) {
+            errors.push(format!("failed to remove worktree: {error}"));
+        }
+        let conversations = ConversationService::new(self.data_dir.join("conversations"));
+        if let Err(error) = conversations.delete_conversation(&session.id) {
+            errors.push(format!("failed to delete conversation files: {error}"));
+        }
+        let snapshots = SnapshotService::new(self.data_dir.join("snapshots"));
+        if let Err(error) = snapshots.delete_session(session) {
+            errors.push(format!("failed to delete snapshot files: {error}"));
+        }
+        errors
+    }
+
+    fn cleanup_unpersisted_session(&self, session: &AgentSession) -> Vec<String> {
+        match self.write_pending_cleanup(&session.id, std::slice::from_ref(session)) {
+            Ok(path) => self.finish_pending_cleanup(&path, std::slice::from_ref(session)),
+            Err(error) => {
+                let mut errors = vec![format!("failed to journal cleanup: {error}")];
+                errors.extend(self.cleanup_session_artifacts(session));
+                errors
+            }
+        }
+    }
+
+    fn cleanup_dir(&self) -> PathBuf {
+        self.data_dir.join("pending-cleanup")
+    }
+
+    fn write_pending_cleanup(
+        &self,
+        record_id: &str,
+        sessions: &[AgentSession],
+    ) -> Result<PathBuf, String> {
+        let directory = self.cleanup_dir();
+        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        let payload = serde_json::to_vec_pretty(&PendingSessionCleanup {
+            sessions: sessions.to_vec(),
+        })
+        .map_err(|error| error.to_string())?;
+        let path = directory.join(format!("{record_id}.json"));
+        let temporary = directory.join(format!(".{record_id}.{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&temporary, payload).map_err(|error| error.to_string())?;
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|error| {
+                let _ = std::fs::remove_file(&temporary);
+                error.to_string()
+            })?;
+        }
+        std::fs::rename(&temporary, &path).map_err(|error| {
+            let _ = std::fs::remove_file(&temporary);
+            error.to_string()
+        })?;
+        Ok(path)
+    }
+
+    fn finish_pending_cleanup(
+        &self,
+        record_path: &std::path::Path,
+        sessions: &[AgentSession],
+    ) -> Vec<String> {
+        let mut errors = sessions
+            .iter()
+            .flat_map(|session| {
+                self.cleanup_session_artifacts(session)
+                    .into_iter()
+                    .map(move |error| format!("session {}: {error}", session.id))
+            })
+            .collect::<Vec<_>>();
+        if errors.is_empty() {
+            if let Err(error) = std::fs::remove_file(record_path) {
+                errors.push(format!("failed to clear cleanup record: {error}"));
+            }
+        }
+        errors
+    }
+
+    fn retry_pending_cleanup(&self) {
+        let directory = self.cleanup_dir();
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            let record = std::fs::read(&path)
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| {
+                    serde_json::from_slice::<PendingSessionCleanup>(&bytes)
+                        .map_err(|error| error.to_string())
+                });
+            let Ok(record) = record else {
+                tracing::warn!(path = %path.display(), "failed to read pending session cleanup");
+                continue;
+            };
+            let mut session_ids = record
+                .sessions
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>();
+            session_ids.sort_unstable();
+            session_ids.dedup();
+            let Ok(_guards) = session_ids
+                .into_iter()
+                .map(|session_id| self.acquire_run(session_id))
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                continue;
+            };
+            let db = match self.db() {
+                Ok(db) => db,
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), error = %error, "failed to check pending session cleanup");
+                    continue;
+                }
+            };
+            let mut lookup_failed = false;
+            let still_active = record.sessions.iter().any(|session| {
+                match SessionRepository::find_by_id(&db, &session.id) {
+                    Ok(found) => found.is_some(),
+                    Err(_) => {
+                        lookup_failed = true;
+                        true
+                    }
+                }
+            });
+            if lookup_failed {
+                tracing::warn!(path = %path.display(), "failed to verify pending session cleanup");
+                continue;
+            }
+            if still_active {
+                if let Err(error) = std::fs::remove_file(&path) {
+                    tracing::warn!(path = %path.display(), error = %error, "failed to discard inactive cleanup intent");
+                }
+                continue;
+            }
+            for error in self.finish_pending_cleanup(&path, &record.sessions) {
+                tracing::warn!(path = %path.display(), error = %error, "pending session cleanup remains incomplete");
+            }
+        }
     }
 
     pub fn create_group(&self, session_ids: Vec<String>) -> Result<String, String> {
@@ -294,6 +650,10 @@ impl SessionService {
         SessionRepository::update_title(&self.db()?, session_id, title)
     }
 
+    pub fn touch_session(&self, session_id: &str) -> Result<(), String> {
+        SessionRepository::touch(&self.db()?, session_id)
+    }
+
     pub fn refresh_session_summary(&self, session_id: &str) -> Result<(), String> {
         let session = self
             .get_session(session_id)?
@@ -312,6 +672,19 @@ impl SessionService {
         let db = Database::new(self.db_path.clone()).map_err(|e| e.to_string())?;
         db.init()?;
         Ok(db)
+    }
+
+    fn provision_session_worktree(&self, session: &mut AgentSession) -> Result<(), String> {
+        let source = PathBuf::from(&session.source_directory);
+        let Some(worktree) =
+            self.worktree_service
+                .provision(&session.project_id, &session.id, &source)?
+        else {
+            return Ok(());
+        };
+        session.source_directory = worktree.source_directory.to_string_lossy().to_string();
+        session.directory = worktree.directory.to_string_lossy().to_string();
+        Ok(())
     }
 
     fn normalize_session_ids_to_roots(
@@ -336,10 +709,34 @@ fn default_chat_title(number: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::ProjectRepository;
-    use crate::Project;
+    use crate::database::{MessageRepository, ProjectRepository};
+    use crate::{Message, MessageRole, Project};
     use chrono::Utc;
     use tempfile::TempDir;
+
+    fn git(work: &std::path::Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(work)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_repository(work: &std::path::Path) {
+        git(work, &["init"]);
+        git(work, &["config", "user.email", "test@example.com"]);
+        git(work, &["config", "user.name", "Arachne Test"]);
+        std::fs::write(work.join("tracked.txt"), "committed\n").unwrap();
+        git(work, &["add", "."]);
+        git(work, &["commit", "-m", "initial"]);
+    }
 
     /// Builds a session service backed by a temp file, and returns the
     /// session working directory (also a temp dir) used to satisfy the
@@ -436,9 +833,7 @@ mod tests {
         assert_eq!(session.model, "claude-sonnet-4-20250514");
         assert_eq!(
             session.directory,
-            work.path()
-                .canonicalize()
-                .unwrap()
+            canonicalize_directory(&work.path().to_string_lossy())
                 .to_string_lossy()
                 .to_string()
         );
@@ -532,6 +927,57 @@ mod tests {
     }
 
     #[test]
+    fn git_sessions_receive_isolated_worktrees_with_dirty_state() {
+        let (service, work, _db) = make_service();
+        init_repository(work.path());
+        std::fs::write(work.path().join("tracked.txt"), "dirty\n").unwrap();
+        std::fs::write(work.path().join("untracked.txt"), "new\n").unwrap();
+        seed_project(&service, "p1", "arachne");
+
+        let first_id = service
+            .create_session(
+                "p1".to_string(),
+                work.path().to_string_lossy().to_string(),
+                "anthropic".to_string(),
+                "claude".to_string(),
+            )
+            .unwrap();
+        let second_id = service
+            .create_session(
+                "p1".to_string(),
+                work.path().to_string_lossy().to_string(),
+                "anthropic".to_string(),
+                "claude".to_string(),
+            )
+            .unwrap();
+        let first = service.get_session(&first_id).unwrap().unwrap();
+        let second = service.get_session(&second_id).unwrap().unwrap();
+
+        assert_eq!(first.source_directory, second.source_directory);
+        assert_ne!(first.directory, second.directory);
+        assert_eq!(
+            std::fs::read_to_string(PathBuf::from(&first.directory).join("tracked.txt")).unwrap(),
+            "dirty\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(PathBuf::from(&first.directory).join("untracked.txt")).unwrap(),
+            "new\n"
+        );
+        std::fs::write(
+            PathBuf::from(&first.directory).join("tracked.txt"),
+            "first\n",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(PathBuf::from(&second.directory).join("tracked.txt")).unwrap(),
+            "dirty\n"
+        );
+
+        service.delete_session(&first_id).unwrap();
+        assert!(!PathBuf::from(first.directory).exists());
+    }
+
+    #[test]
     fn create_session_chat_converts_root_and_transfers_group() {
         let (service, work, _db) = make_service();
         seed_project(&service, "p1", "arachne");
@@ -585,22 +1031,84 @@ mod tests {
             )
             .unwrap();
         let first = service.create_session_chat(&root_id).unwrap();
-        let second = service.create_session_chat(&first.chat_session_id).unwrap();
+        let first_root_id = first.root_session_id.clone();
+        let first_chat_id = first.chat_session_id.clone();
+        drop(first);
+        let second = service.create_session_chat(&first_chat_id).unwrap();
 
-        assert_eq!(second.root_session_id, first.root_session_id);
-        let chats = service.session_chats(&first.root_session_id).unwrap();
+        assert_eq!(second.root_session_id, first_root_id);
+        let chats = service.session_chats(&first_root_id).unwrap();
         assert_eq!(chats.len(), 3);
         assert!(chats
             .iter()
-            .all(|chat| chat.parent_session_id.as_deref() == Some(first.root_session_id.as_str())));
+            .all(|chat| chat.parent_session_id.as_deref() == Some(first_root_id.as_str())));
         assert_eq!(chats[0].title.as_deref(), Some("Chat 1"));
         assert_eq!(chats[1].title.as_deref(), Some("Chat 2"));
         assert_eq!(chats[2].title.as_deref(), Some("Chat 3"));
     }
 
     #[test]
-    fn delete_session_removes_from_db() {
+    fn rollback_chat_creation_restores_original_root() {
         let (service, work, _db) = make_service();
+        init_repository(work.path());
+        seed_project(&service, "p1", "arachne");
+        let original_id = service
+            .create_session(
+                "p1".to_string(),
+                work.path().to_string_lossy().to_string(),
+                "anthropic".to_string(),
+                "claude".to_string(),
+            )
+            .unwrap();
+        let created = service.create_session_chat(&original_id).unwrap();
+        let chat = service
+            .get_session(&created.chat_session_id)
+            .unwrap()
+            .unwrap();
+        let root_id = created.root_session_id.clone();
+        let chat_id = created.chat_session_id.clone();
+
+        service.rollback_session_chat_creation(created).unwrap();
+
+        let original = service.get_session(&original_id).unwrap().unwrap();
+        assert!(original.parent_session_id.is_none());
+        assert!(original.title.is_none());
+        assert!(service
+            .get_session(&root_id)
+            .unwrap()
+            .is_none());
+        assert!(service
+            .get_session(&chat_id)
+            .unwrap()
+            .is_none());
+        assert!(!PathBuf::from(chat.directory).exists());
+    }
+
+    #[test]
+    fn root_run_lock_serializes_chat_creation() {
+        let (service, work, _db) = make_service();
+        seed_project(&service, "p1", "arachne");
+        let root_id = service
+            .create_session(
+                "p1".to_string(),
+                work.path().to_string_lossy().to_string(),
+                "anthropic".to_string(),
+                "claude".to_string(),
+            )
+            .unwrap();
+        let guard = service.acquire_run(&root_id).unwrap();
+
+        let error = service.create_session_chat(&root_id).unwrap_err();
+        assert!(error.contains("active run"));
+        assert!(service.session_chats(&root_id).unwrap().is_empty());
+
+        drop(guard);
+        service.create_session_chat(&root_id).unwrap();
+    }
+
+    #[test]
+    fn delete_session_removes_from_db() {
+        let (service, work, db_dir) = make_service();
         seed_project(&service, "p1", "arachne");
         let id = service
             .create_session(
@@ -610,6 +1118,13 @@ mod tests {
                 "claude-sonnet-4-20250514".to_string(),
             )
             .unwrap();
+        let db = Database::new(db_dir.path().join("sessions.sqlite")).unwrap();
+        db.init().unwrap();
+        MessageRepository::insert(
+            &db,
+            &Message::new(id.clone(), MessageRole::User, "legacy".to_string()),
+        )
+        .unwrap();
 
         service.delete_session(&id).expect("delete_session");
         let found = service.get_session(&id).expect("get_session");
@@ -618,6 +1133,105 @@ mod tests {
             &format!("found={:?}", found),
         );
         assert!(found.is_none());
+    }
+
+    #[test]
+    fn active_run_prevents_session_deletion() {
+        let (service, work, _db) = make_service();
+        seed_project(&service, "p1", "arachne");
+        let id = service
+            .create_session(
+                "p1".to_string(),
+                work.path().to_string_lossy().to_string(),
+                "anthropic".to_string(),
+                "claude".to_string(),
+            )
+            .unwrap();
+        let guard = service.acquire_run(&id).unwrap();
+
+        let error = service.delete_session(&id).unwrap_err();
+        assert!(error.contains("active run"));
+        assert!(service.get_session(&id).unwrap().is_some());
+
+        drop(guard);
+        service.delete_session(&id).unwrap();
+        assert!(service.get_session(&id).unwrap().is_none());
+    }
+
+    #[test]
+    fn pending_cleanup_is_retried_on_startup() {
+        let (service, work, db_dir) = make_service();
+        let session = AgentSession::new(
+            "p1".to_string(),
+            work.path().to_string_lossy().to_string(),
+            "anthropic".to_string(),
+            "claude".to_string(),
+        );
+        let conversations = ConversationService::new(db_dir.path().join("conversations"));
+        conversations.create_conversation(&session.id).unwrap();
+        let snapshot = db_dir
+            .path()
+            .join("snapshots")
+            .join(&session.project_id)
+            .join(&session.id)
+            .join("HEAD");
+        std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        std::fs::write(&snapshot, "snapshot").unwrap();
+        let record = service
+            .write_pending_cleanup(&session.id, std::slice::from_ref(&session))
+            .unwrap();
+        assert!(record.exists());
+
+        let guard = service.acquire_run(&session.id).unwrap();
+        service.retry_pending_cleanup();
+        assert!(record.exists());
+        assert!(snapshot.exists());
+
+        drop(guard);
+        service.retry_pending_cleanup();
+
+        assert!(!record.exists());
+        assert!(!snapshot.exists());
+        assert!(!conversations.get_conversation_path(&session.id).exists());
+    }
+
+    #[test]
+    fn active_child_prevents_root_tree_deletion() {
+        let (service, work, _db) = make_service();
+        seed_project(&service, "p1", "arachne");
+        let original_id = service
+            .create_session(
+                "p1".to_string(),
+                work.path().to_string_lossy().to_string(),
+                "anthropic".to_string(),
+                "claude".to_string(),
+            )
+            .unwrap();
+        let created = service.create_session_chat(&original_id).unwrap();
+        let root_id = created.root_session_id.clone();
+        let chat_id = created.chat_session_id.clone();
+        drop(created);
+        let guard = service.acquire_run(&chat_id).unwrap();
+
+        let error = service.delete_session_tree(&root_id).unwrap_err();
+        assert!(error.contains("active run"));
+        assert!(service
+            .get_session(&root_id)
+            .unwrap()
+            .is_some());
+        assert!(service.get_session(&original_id).unwrap().is_some());
+        assert!(service
+            .get_session(&chat_id)
+            .unwrap()
+            .is_some());
+
+        drop(guard);
+        service.delete_session_tree(&root_id).unwrap();
+        assert!(service.get_session(&original_id).unwrap().is_none());
+        assert!(service
+            .get_session(&chat_id)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -885,10 +1499,7 @@ mod tests {
         assert_eq!(child.parent_session_id.as_deref(), Some(parent_id.as_str()));
         assert_eq!(
             child.directory,
-            peer_dir
-                .path()
-                .canonicalize()
-                .unwrap()
+            canonicalize_directory(&peer_dir.path().to_string_lossy())
                 .to_string_lossy()
                 .to_string()
         );
@@ -933,7 +1544,7 @@ mod tests {
             .expect("create_session");
 
         let session = service.get_session(&id).unwrap().unwrap();
-        let expected = work.path().canonicalize().unwrap();
+        let expected = canonicalize_directory(&work.path().to_string_lossy());
         let stored = PathBuf::from(&session.directory);
 
         // Byte-level equality on the canonical form. On POSIX,
