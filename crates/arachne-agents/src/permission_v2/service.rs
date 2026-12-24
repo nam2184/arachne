@@ -325,7 +325,11 @@ impl std::fmt::Display for CheckError {
             } => {
                 write!(f, "permission denied: {permission} {pattern}")
             }
-            CheckError::Rejected { id } => write!(f, "user rejected request {}", id.0),
+            // The agent reads this.
+            CheckError::Rejected { .. } => write!(
+                f,
+                "the user did not allow this. Do not try it again; ask what they want instead"
+            ),
             CheckError::NotFound { id } => write!(f, "no pending request with id {}", id.0),
         }
     }

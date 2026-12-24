@@ -11,7 +11,23 @@ pub struct ArachneDirs {
     pub cache_dir: PathBuf,
 }
 
+static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Keeps everything of this process under one folder. Call it before anything
+/// else asks for a path; later calls do nothing.
+pub fn use_home(home: PathBuf) {
+    let _ = HOME.set(home);
+}
+
 pub fn app_dirs() -> ArachneDirs {
+    if let Some(home) = HOME.get() {
+        return ArachneDirs {
+            config_dir: home.join("config"),
+            data_dir: home.clone(),
+            cache_dir: home.join("cache"),
+        };
+    }
+
     if let Some(dirs) = directories::ProjectDirs::from(QUALIFIER, ORGANIZATION, APPLICATION) {
         return ArachneDirs {
             config_dir: dirs.config_dir().to_path_buf(),

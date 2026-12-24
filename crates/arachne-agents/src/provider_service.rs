@@ -162,6 +162,61 @@ impl ProviderService {
         self.configs.read().iter().find(|c| c.name == name).cloned()
     }
 
+    /// The saved configuration, or a fresh one for a provider that only the
+    /// catalog knows. Those get no row of their own: there are hundreds.
+    pub fn config_or_catalog(&self, name: &str) -> Option<ProviderConfig> {
+        if let Some(config) = self.get_config(name) {
+            return Some(config);
+        }
+        let catalog = crate::llm::providers::catalog::catalog();
+        let entry = catalog.provider(name)?;
+        let model = entry.default_model().map(|model| model.id.clone());
+        let mut config = provider_config(
+            name,
+            &model.unwrap_or_default(),
+            protocol_for_provider(name),
+            true,
+        );
+        if let Ok(auth) = self.get_auth_state(name) {
+            config.auth_field_type = auth.field_type.clone();
+            config.api_key = auth.selected_token().and_then(non_empty);
+            config.auth_account_id = auth.account_id.and_then(non_empty);
+        }
+        Some(config)
+    }
+
+    /// Catalog providers the user can use now, by id.
+    pub fn connected(&self) -> Vec<String> {
+        use crate::llm::providers::catalog::{catalog, CatalogProvider};
+        let signed_in: Vec<String> = self
+            .get_auth_states()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|auth| auth.selected_token().is_some())
+            .map(|auth| auth.provider_name)
+            .collect();
+        catalog()
+            .providers()
+            .filter(|(id, _)| {
+                // Only the environment can hold a key for the others, so the
+                // database is not asked about each of them.
+                let config = match signed_in.iter().any(|name| name == id) {
+                    true => self.config_or_catalog(id),
+                    false => self.get_config(id).or_else(|| {
+                        Some(provider_config(id, "", protocol_for_provider(id), true))
+                    }),
+                };
+                config.is_some_and(|config| {
+                    (config.auth_field_type == ProviderAuthFieldType::OAuth
+                        && config.api_key.is_some())
+                        || CatalogProvider::from_config(&config)
+                            .is_some_and(|provider| provider.is_set_up())
+                })
+            })
+            .map(|(id, _)| id.to_string())
+            .collect()
+    }
+
     pub fn get_auth_states(&self) -> Result<Vec<ProviderAuthState>, String> {
         let db = self.db()?;
         Ok(ProviderAuthStateRepository::list(&db)?

@@ -1,17 +1,16 @@
 //! `arachne session …` verbs.
 //!
-//! Read-only verbs (`ls`, `show`, `messages`, `diff`) compile and run on the
-//! shared `arachne-agents::SessionService` + `ConversationService`.
-//! Stream/writer verbs (`msg`, `stream`, `stop`, `fork`) return a clear
-//! "needs `SessionRunner`" message for v1 — wiring them is the next PR,
-//! since `SessionRunner` lives behind Tauri types in `src-tauri/services/`
-//! today and needs extraction into `arachne-agents` first.
+//! Read-only verbs (`ls`, `show`, `messages`, `diff`) run on the shared
+//! `arachne-agents::SessionService` + `ConversationService`. `msg` and
+//! `stream` run the agent through `arachne-agents::runtime`.
 
 use anyhow::Result;
 use clap::Subcommand;
 
 use crate::app::ArachneApp;
+use crate::commands::chat::{model_choice, new_session, stop_file, Driver, Mode};
 use crate::output::{self, print_json_line, table, OutputFormat};
+use arachne_agents::runtime::TurnEnd;
 
 #[derive(Debug, Subcommand)]
 pub enum SessionCommand {
@@ -19,21 +18,15 @@ pub enum SessionCommand {
     Ls(SessionLs),
     /// Show one session (metadata + last N messages).
     Show(SessionShow),
+    /// Start a session in a folder and print its id.
+    New(SessionNew),
     /// Send a message and print the final assistant response.
-    ///
-    /// **Not yet implemented** — needs the `SessionRunner` extraction PR.
     Msg(SessionMsg),
     /// Stream a message as NDJSON events on stdout.
-    ///
-    /// **Not yet implemented** — needs `SessionRunner` + `MessageBus`.
     Stream(SessionStream),
-    /// Cancel a running session stream.
-    ///
-    /// **Not yet implemented** — needs `SessionCancelToken` exposure.
+    /// Stop an answer that another `arachne` is working on.
     Stop(SessionStop),
-    /// Fork a session at a given message index.
-    ///
-    /// **Not yet implemented** — needs new `SessionService::fork_session`.
+    /// Copy a session, so that it can go on in two directions.
     Fork(SessionFork),
     /// Delete a session, transcript, snapshots, and managed worktree.
     Delete(SessionDelete),
@@ -349,67 +342,177 @@ fn require_session(app: &ArachneApp, session_id: &str) -> Result<()> {
     Ok(())
 }
 
-// ---------- not-yet-implemented verbs ----------
+// ---------- new ----------
 
-macro_rules! needs_runner {
-    ($verb:literal, $session_id:expr) => {{
-        Err(anyhow::anyhow!(
-            "`arachne session {verb} {id}` is not yet implemented; it needs SessionRunner support",
-            verb = $verb,
-            id = $session_id
-        ))
-    }};
+#[derive(Debug, clap::Args)]
+pub struct SessionNew {
+    /// The folder to work in.
+    #[arg(long, default_value = ".")]
+    dir: std::path::PathBuf,
+    #[arg(long)]
+    provider: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    /// Work on a copy of the git repository, as the desktop app does.
+    #[arg(long)]
+    worktree: bool,
+}
+
+fn run_new(app: &mut ArachneApp, args: SessionNew, format: OutputFormat) -> Result<()> {
+    let (provider, model) = model_choice(app, args.provider, args.model)?;
+    let id = new_session(app, &args.dir, provider, model, args.worktree)?;
+    match format {
+        OutputFormat::Json => output::print(format, &serde_json::json!({ "session_id": id }))?,
+        _ => println!("{id}"),
+    }
+    Ok(())
+}
+
+// ---------- msg, stream ----------
+
+fn choose_model(
+    app: &ArachneApp,
+    session_id: &str,
+    provider: Option<String>,
+    model: Option<String>,
+) -> Result<()> {
+    let session = app
+        .session_service
+        .get_session(session_id)
+        .map_err(anyhow::Error::msg)?
+        .ok_or_else(|| anyhow::anyhow!("session not found: {session_id}"))?;
+    if provider.is_none() && model.is_none() {
+        return Ok(());
+    }
+    let provider = provider.or(Some(session.provider));
+    let (provider, model) = model_choice(app, provider, model)?;
+    app.session_service
+        .update_session_provider(session_id, &provider, &model)
+        .map_err(anyhow::Error::msg)
 }
 
 #[derive(Debug, clap::Args)]
 pub struct SessionMsg {
     session_id: String,
     message: String,
-    #[arg(long)]
-    mode: Option<String>,
+    #[arg(long, value_enum, default_value_t = Mode::Ask)]
+    mode: Mode,
     #[arg(long)]
     provider: Option<String>,
     #[arg(long)]
     model: Option<String>,
 }
-fn run_msg(args: SessionMsg) -> Result<()> {
-    needs_runner!("msg", args.session_id)
+fn run_msg(app: &mut ArachneApp, args: SessionMsg, format: OutputFormat) -> Result<()> {
+    choose_model(app, &args.session_id, args.provider, args.model)?;
+    let mut driver = Driver::new(app)?;
+    let end = driver.turn(
+        &args.session_id,
+        args.message,
+        args.mode,
+        std::sync::Arc::new(|_| {}),
+    )?;
+    let (answer, stopped) = match end {
+        TurnEnd::Answered(answer) => (answer, false),
+        TurnEnd::Stopped => (String::new(), true),
+    };
+    match format {
+        OutputFormat::Json => output::print(
+            format,
+            &serde_json::json!({
+                "session_id": args.session_id,
+                "answer": answer,
+                "stopped": stopped,
+            }),
+        )?,
+        _ if stopped => eprintln!("stopped"),
+        _ => println!("{answer}"),
+    }
+    Ok(())
 }
 
 #[derive(Debug, clap::Args)]
 pub struct SessionStream {
     session_id: String,
     message: String,
-    #[arg(long)]
-    mode: Option<String>,
+    #[arg(long, value_enum, default_value_t = Mode::Ask)]
+    mode: Mode,
     #[arg(long)]
     provider: Option<String>,
     #[arg(long)]
     model: Option<String>,
 }
-fn run_stream(args: SessionStream) -> Result<()> {
-    needs_runner!("stream", args.session_id)
+fn run_stream(app: &mut ArachneApp, args: SessionStream) -> Result<()> {
+    choose_model(app, &args.session_id, args.provider, args.model)?;
+    let mut driver = Driver::new(app)?;
+    let events = std::sync::Arc::new(|event| {
+        let _ = print_json_line(&event);
+    });
+    let end = driver.turn(&args.session_id, args.message, args.mode, events)?;
+    print_json_line(&serde_json::json!({
+        "type": "end",
+        "session_id": args.session_id,
+        "stopped": end == TurnEnd::Stopped,
+    }))
 }
 
 #[derive(Debug, clap::Args)]
 pub struct SessionStop {
     session_id: String,
-    /// Hard-cancel vs. soft-cancel (current session only).
-    #[arg(long)]
-    hard: bool,
 }
-fn run_stop(args: SessionStop) -> Result<()> {
-    needs_runner!("stop", args.session_id)
+fn run_stop(app: &mut ArachneApp, args: SessionStop) -> Result<()> {
+    require_session(app, &args.session_id)?;
+    let is_idle = || app.session_service.acquire_run(&args.session_id).is_ok();
+    if is_idle() {
+        println!("not running");
+        return Ok(());
+    }
+    let file = stop_file(app, &args.session_id);
+    std::fs::create_dir_all(file.parent().expect("the stop file has a folder"))?;
+    std::fs::write(&file, "")?;
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if is_idle() {
+            println!("stopped");
+            return Ok(());
+        }
+    }
+    let _ = std::fs::remove_file(file);
+    anyhow::bail!("the session is still running; if the desktop app runs it, stop it there")
 }
 
 #[derive(Debug, clap::Args)]
 pub struct SessionFork {
     session_id: String,
+    /// Copy only the messages up to this one, counted from 1.
     #[arg(long)]
     from_msg: Option<usize>,
 }
-fn run_fork(args: SessionFork) -> Result<()> {
-    needs_runner!("fork", args.session_id)
+fn run_fork(app: &mut ArachneApp, args: SessionFork, format: OutputFormat) -> Result<()> {
+    let session = app
+        .session_service
+        .get_session(&args.session_id)
+        .map_err(anyhow::Error::msg)?
+        .ok_or_else(|| anyhow::anyhow!("session not found: {}", args.session_id))?;
+    let id = new_session(
+        app,
+        std::path::Path::new(&session.source_directory),
+        session.provider,
+        session.model,
+        session.directory != session.source_directory,
+    )?;
+    app.conversation_service
+        .copy_conversation(&args.session_id, &id, args.from_msg)
+        .map_err(anyhow::Error::msg)?;
+    if let Some(title) = &session.title {
+        app.session_service
+            .update_session_title(&id, Some(&format!("{title} (copy)")))
+            .map_err(anyhow::Error::msg)?;
+    }
+    match format {
+        OutputFormat::Json => output::print(format, &serde_json::json!({ "session_id": id }))?,
+        _ => println!("{id}"),
+    }
+    Ok(())
 }
 
 // ---------- dispatcher ----------
@@ -426,10 +529,11 @@ pub fn dispatch(
         SessionCommand::Diff(a) => run_diff(app, a),
         SessionCommand::Provider(a) => run_provider(app, a, global_output),
         SessionCommand::Delete(a) => run_delete(app, a, global_output),
-        SessionCommand::Msg(a) => run_msg(a),
-        SessionCommand::Stream(a) => run_stream(a),
-        SessionCommand::Stop(a) => run_stop(a),
-        SessionCommand::Fork(a) => run_fork(a),
+        SessionCommand::New(a) => run_new(app, a, global_output),
+        SessionCommand::Msg(a) => run_msg(app, a, global_output),
+        SessionCommand::Stream(a) => run_stream(app, a),
+        SessionCommand::Stop(a) => run_stop(app, a),
+        SessionCommand::Fork(a) => run_fork(app, a, global_output),
     }
 }
 
@@ -489,10 +593,10 @@ mod tests {
     }
 
     #[test]
-    fn stubbed_msg_returns_error() {
+    fn msg_to_an_unknown_session_returns_error() {
         let mut app = fresh_app();
         let cmd: crate::Command = parse(&["arachne", "session", "msg", "anything", "hi"]);
         let error = run(cmd, &mut app).unwrap_err();
-        assert!(error.to_string().contains("not yet implemented"));
+        assert!(error.to_string().contains("session not found"));
     }
 }

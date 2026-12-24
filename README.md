@@ -66,6 +66,20 @@ npm run build
 npm run tauri:prod
 ```
 
+## Command line
+
+`cargo build --release -p arachne-cli` makes `arachne`, which works without the desktop app.
+
+```bash
+arachne provider ls --all          # every model provider it knows
+arachne provider login anthropic   # asks for the key and checks it
+arachne models anthropic
+arachne chat                       # a conversation in this folder
+arachne acp                        # for editors and apps, over the Agent Client Protocol
+```
+
+The providers and models come from [models.dev](https://models.dev), and a local server such as Ollama or LM Studio is found by itself. A copy of the list ships in `config/providers.json`.
+
 ## Tools & Plugins
 
 Tools are the agent's hands. Arachne ships with a curated set of built-ins and supports MCP servers as the plugin path.

@@ -16,10 +16,12 @@ pub mod permission_v2;
 pub mod provider_oauth;
 pub mod provider_service;
 pub mod routing;
+pub mod runtime;
 pub mod sandbox;
 pub mod sessions;
 pub mod snapshot;
 pub mod ssrf;
+pub mod tool_images;
 pub mod tools;
 pub mod worktree;
 

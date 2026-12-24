@@ -140,7 +140,7 @@ fn arachne_cli_home_override_creates_data_dir() {
 }
 
 #[test]
-fn stubbed_session_commands_exit_nonzero() {
+fn session_commands_need_a_known_session() {
     let home = fresh_home();
     for args in [
         &["session", "msg", "session-id", "hello"][..],
@@ -150,7 +150,7 @@ fn stubbed_session_commands_exit_nonzero() {
     ] {
         let (_, stderr, code) = run_arachne(args, &home);
         assert_ne!(code, 0, "{args:?} unexpectedly succeeded");
-        assert!(stderr.contains("not yet implemented"), "got: {stderr}");
+        assert!(stderr.contains("session not found"), "got: {stderr}");
     }
     std::fs::remove_dir_all(&home).ok();
 }

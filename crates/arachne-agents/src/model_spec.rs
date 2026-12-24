@@ -79,6 +79,23 @@ impl ModelRegistry {
         }
     }
 
+    /// Adds the limits of one catalog provider's models. The limits from the
+    /// embedded file stay in charge where both know a model.
+    pub fn with_catalog_provider(mut self, provider: &str) -> Self {
+        let catalog = crate::llm::providers::catalog::catalog();
+        let models = catalog.provider(provider).map(|entry| &entry.models);
+        for model in models.into_iter().flatten().filter(|model| model.context > 0) {
+            self.specs
+                .entry((provider.to_string(), model.id.clone()))
+                .or_insert_with(|| ModelSpec {
+                    id: model.id.clone(),
+                    context_window: model.context,
+                    max_output: model.answer_limit(),
+                });
+        }
+        self
+    }
+
     pub fn lookup(&self, provider: &str, model: &str) -> &ModelSpec {
         self.specs
             .get(&(provider.to_string(), model.to_string()))

@@ -112,6 +112,29 @@ impl SessionService {
         self.create_session_with_parent(project_id, directory, provider, model, None)
     }
 
+    /// Same as `create_session`, but the agent works in the directory itself
+    /// and never in a worktree. For front ends that show the user that folder.
+    pub fn create_session_in_place(
+        &self,
+        project_id: String,
+        directory: &str,
+        provider: String,
+        model: String,
+    ) -> Result<String, String> {
+        let db = self.db()?;
+        if ProjectRepository::find_by_id(&db, &project_id)?.is_none() {
+            return Err("Project must exist before creating sessions".to_string());
+        }
+        let canonical = canonicalize_directory(directory);
+        if !canonical.is_dir() {
+            return Err(format!("Session directory does not exist: {directory}"));
+        }
+        let directory = canonical.to_string_lossy().to_string();
+        let session = AgentSession::new(project_id, directory, provider, model);
+        SessionRepository::insert(&db, &session)?;
+        Ok(session.id)
+    }
+
     /// Same as `create_session` but with an optional `parent_session_id` for
     /// sub-agents. When `parent.is_some()` the directory is allowed to differ
     /// from the caller's but it still must exist.

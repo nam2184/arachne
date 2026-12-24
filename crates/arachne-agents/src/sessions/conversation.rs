@@ -351,6 +351,30 @@ impl ConversationService {
         Ok(())
     }
 
+    /// Starts `to` with what was said in `from`: all of it, or the first
+    /// `first` messages.
+    pub fn copy_conversation(
+        &self,
+        from: &str,
+        to: &str,
+        first: Option<usize>,
+    ) -> Result<(), String> {
+        let mut ui = self.read_ui_conversation(from)?;
+        let mut ai = self.read_ai_conversation(from)?;
+        if let Some(first) = first {
+            // A compacted conversation counts differently, so both start from
+            // what the user sees.
+            ui.messages.truncate(first);
+            ai = ui.clone();
+        }
+        ui.session_id = to.to_string();
+        ai.session_id = to.to_string();
+        let session_lock = self.get_lock(to);
+        let _session_guard = session_lock.lock();
+        self.write_ai_conversation(to, &ai)?;
+        self.write_ui_conversation(to, &ui)
+    }
+
     pub fn delete_conversation(&self, session_id: &str) -> Result<(), String> {
         let session_lock = self.get_lock(session_id);
         let _session_guard = session_lock.lock();

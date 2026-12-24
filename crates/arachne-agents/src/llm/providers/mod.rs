@@ -16,6 +16,7 @@ use super::request::{LlmError, LlmRequest, LlmResponse};
 /// tool error so it can self-correct.
 pub type ToolDispatcherFn = dyn Fn(&str, serde_json::Value) -> Result<String, String> + Send + Sync;
 
+pub mod catalog;
 pub(crate) mod error_parsing;
 mod http;
 pub mod minimax_token_plan;
@@ -29,6 +30,30 @@ pub use sdk::{
     aisdk_api_key_env, aisdk_docs_url, aisdk_provider_base_url_env, aisdk_provider_from_config,
     aisdk_provider_model_env, aisdk_supported_provider_names,
 };
+
+/// The provider for a configuration. The catalog serves all but the two
+/// sign-ins it does not know: ChatGPT accounts and MiniMax token plans.
+pub fn provider_for_config(config: &crate::ProviderConfig) -> Option<Arc<dyn LlmProvider>> {
+    if config.name == "minimax" && config.protocol == crate::ProviderProtocol::OpenAI {
+        return Some(Arc::new(MiniMaxTokenPlanProvider::from_config(config)));
+    }
+    if config.auth_field_type == crate::ProviderAuthFieldType::ApiKey {
+        if let Some(provider) = catalog::CatalogProvider::from_config(config) {
+            return Some(Arc::new(provider));
+        }
+    }
+    aisdk_provider_from_config(config)
+}
+
+/// The same provider with as little thinking before an answer as it allows.
+pub fn quick_provider_for_config(config: &crate::ProviderConfig) -> Option<Arc<dyn LlmProvider>> {
+    if config.auth_field_type == crate::ProviderAuthFieldType::ApiKey {
+        if let Some(provider) = catalog::CatalogProvider::from_config(config) {
+            return Some(Arc::new(provider.quick()));
+        }
+    }
+    provider_for_config(config)
+}
 
 #[async_trait]
 pub trait LlmProvider: Send + Sync {

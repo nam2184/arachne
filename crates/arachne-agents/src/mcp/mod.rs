@@ -18,12 +18,16 @@ use tokio::time::timeout;
 
 use crate::config::{McpServerConfig, McpTransport, RuntimeConfig};
 use crate::llm::events::ToolDefinition;
+use crate::permission_v2::PermissionService;
 use crate::{ToolCall, ToolResult};
+
+pub mod questions;
+use questions::Questions;
 
 const TOOL_PREFIX: &str = "mcp__";
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
-const PROTOCOL_VERSION: &str = "2024-11-05";
+const PROTOCOL_VERSION: &str = "2025-06-18";
 
 #[derive(Debug, Clone, Deserialize)]
 struct McpListToolsResult {
@@ -78,7 +82,7 @@ struct McpContent {
 struct StdioClient {
     child: Child,
     stdin: ChildStdin,
-    stdout: ChildStdout,
+    stdout: tokio::io::BufReader<ChildStdout>,
     next_id: u64,
 }
 
@@ -147,6 +151,16 @@ impl McpManager {
     }
 
     pub async fn run_tool_call(&self, call: &ToolCall, config: &RuntimeConfig) -> ToolResult {
+        self.run_tool_call_for(call, config, None).await
+    }
+
+    /// Like `run_tool_call`, for a session where the server can ask the user.
+    pub async fn run_tool_call_for(
+        &self,
+        call: &ToolCall,
+        config: &RuntimeConfig,
+        permissions: Option<&PermissionService>,
+    ) -> ToolResult {
         let Some((server_part, tool_part)) = parse_tool_name(&call.name) else {
             return failure(&call.name, "invalid MCP tool name".to_string());
         };
@@ -179,15 +193,12 @@ impl McpManager {
         };
 
         let arguments = Value::Object(call.arguments.clone().into_iter().collect());
-        match timeout(
-            CALL_TIMEOUT,
-            self.call_tool(server_name, server, &tool.name, arguments),
-        )
-        .await
-        {
-            Ok(Ok(result)) => tool_result(&call.name, server_name, &tool.name, result),
-            Ok(Err(error)) => failure(&call.name, error),
-            Err(_) => failure(&call.name, "MCP tool call timed out".to_string()),
+        let questions = Questions::new(permissions, &call.name);
+        let result = self.call_tool(server_name, server, &tool.name, arguments, &questions);
+        match questions.timeout(CALL_TIMEOUT, result).await {
+            Some(Ok(result)) => tool_result(&call.name, server_name, &tool.name, result),
+            Some(Err(error)) => failure(&call.name, error),
+            None => failure(&call.name, "MCP tool call timed out".to_string()),
         }
     }
 
@@ -202,7 +213,13 @@ impl McpManager {
         }
 
         let result = self
-            .request(&cache_key, server, "tools/list", serde_json::json!({}))
+            .request(
+                &cache_key,
+                server,
+                "tools/list",
+                serde_json::json!({}),
+                &Questions::none(),
+            )
             .await?;
 
         let tools = serde_json::from_value::<McpListToolsResult>(result)
@@ -218,6 +235,7 @@ impl McpManager {
         server: &McpServerConfig,
         tool_name: &str,
         arguments: Value,
+        questions: &Questions<'_>,
     ) -> Result<McpCallResult, String> {
         let cache_key = server_cache_key(server_name, server);
         let result = self
@@ -229,6 +247,7 @@ impl McpManager {
                     "name": tool_name,
                     "arguments": arguments,
                 }),
+                questions,
             )
             .await?;
 
@@ -242,11 +261,19 @@ impl McpManager {
         server: &McpServerConfig,
         method: &str,
         params: Value,
+        questions: &Questions<'_>,
     ) -> Result<Value, String> {
         match server.transport {
-            McpTransport::Stdio => self.stdio_request(cache_key, server, method, params).await,
-            McpTransport::StreamableHttp => http_rpc_request(server, method, params, true).await,
-            McpTransport::PollingHttp => http_rpc_request(server, method, params, false).await,
+            McpTransport::Stdio => {
+                self.stdio_request(cache_key, server, method, params, questions)
+                    .await
+            }
+            McpTransport::StreamableHttp => {
+                http_rpc_request(server, method, params, true, questions).await
+            }
+            McpTransport::PollingHttp => {
+                http_rpc_request(server, method, params, false, &Questions::none()).await
+            }
             McpTransport::Sse => legacy_sse_request(server, method, params).await,
         }
     }
@@ -257,11 +284,12 @@ impl McpManager {
         server: &McpServerConfig,
         method: &str,
         params: Value,
+        questions: &Questions<'_>,
     ) -> Result<Value, String> {
         let client = self.stdio_client_for(cache_key, server).await?;
         let result = {
             let mut client = client.lock().await;
-            client.request(method, params).await
+            client.request(method, params, questions).await
         };
 
         match result {
@@ -357,6 +385,7 @@ impl StdioClient {
             .stdout
             .take()
             .ok_or_else(|| "MCP stdio server stdout unavailable".to_string())?;
+        let stdout = tokio::io::BufReader::new(stdout);
 
         Ok(Self {
             child,
@@ -369,21 +398,21 @@ impl StdioClient {
     async fn initialize(&mut self) -> Result<(), String> {
         self.request(
             "initialize",
-            serde_json::json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "arachne",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }),
+            // Later calls use this connection too, and most of those can ask.
+            initialize_params(true),
+            &Questions::none(),
         )
         .await?;
         self.notify("notifications/initialized", serde_json::json!({}))
             .await
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        questions: &Questions<'_>,
+    ) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
         write_message(
@@ -399,6 +428,10 @@ impl StdioClient {
 
         loop {
             let message = read_message(&mut self.stdout).await?;
+            if let Some(answer) = questions.answer(&message).await {
+                write_message(&mut self.stdin, &answer).await?;
+                continue;
+            }
             let response: RpcResponse = serde_json::from_value(message)
                 .map_err(|error| format!("parse MCP response: {error}"))?;
             if response.id.as_ref().and_then(Value::as_u64) != Some(id) {
@@ -437,13 +470,14 @@ async fn http_rpc_request(
     method: &str,
     params: Value,
     streamable: bool,
+    questions: &Questions<'_>,
 ) -> Result<Value, String> {
-    let client = crate::ssrf::provider_client().clone();
     let url = mcp_url(server)?;
-    let headers = header_map(server)?;
+    let client = http_client_for(&url);
+    let mut headers = header_map(server)?;
     let mut session_id = None;
 
-    let initialize = rpc_request(1, "initialize", initialize_params());
+    let initialize = rpc_request(1, "initialize", initialize_params(questions.can_ask()));
     let initialize_response = post_json_rpc(
         &client,
         &url,
@@ -451,11 +485,16 @@ async fn http_rpc_request(
         session_id.as_deref(),
         initialize,
         streamable,
+        questions,
     )
     .await?;
     session_id = initialize_response.session_id;
     if let Some(value) = initialize_response.body {
-        rpc_result(value, 1, "initialize")?;
+        let result = rpc_result(value, 1, "initialize")?;
+        let version = result["protocolVersion"].as_str();
+        if let Some(version) = version.and_then(|version| HeaderValue::from_str(version).ok()) {
+            headers.insert("mcp-protocol-version", version);
+        }
     }
 
     let _ = post_json_rpc(
@@ -465,6 +504,7 @@ async fn http_rpc_request(
         session_id.as_deref(),
         rpc_notification("notifications/initialized", serde_json::json!({})),
         streamable,
+        questions,
     )
     .await?;
 
@@ -475,6 +515,7 @@ async fn http_rpc_request(
         session_id.as_deref(),
         rpc_request(2, method, params),
         streamable,
+        questions,
     )
     .await?;
     rpc_result(
@@ -516,7 +557,7 @@ async fn legacy_sse_request(
         &client,
         &post_url,
         &headers,
-        rpc_request(1, "initialize", initialize_params()),
+        rpc_request(1, "initialize", initialize_params(false)),
     )
     .await?;
     let initialize_result = read_rpc_result_from_sse(&mut stream, 1, "initialize").await?;
@@ -546,25 +587,29 @@ async fn post_json_rpc(
     session_id: Option<&str>,
     body: Value,
     streamable: bool,
+    questions: &Questions<'_>,
 ) -> Result<HttpRpcResponse, String> {
-    let mut request = client
-        .post(url)
-        .headers(headers.clone())
-        .header(CONTENT_TYPE, "application/json")
-        .header(
-            ACCEPT,
-            if streamable {
-                "application/json, text/event-stream"
-            } else {
-                "application/json"
-            },
-        )
-        .json(&body);
-    if let Some(session_id) = session_id {
-        request = request.header("mcp-session-id", session_id);
-    }
+    let post = |body: &Value| {
+        let mut request = client
+            .post(url)
+            .headers(headers.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .header(
+                ACCEPT,
+                if streamable {
+                    "application/json, text/event-stream"
+                } else {
+                    "application/json"
+                },
+            )
+            .json(body);
+        if let Some(session_id) = session_id {
+            request = request.header("mcp-session-id", session_id);
+        }
+        request
+    };
 
-    let response = request
+    let response = post(&body)
         .send()
         .await
         .map_err(|error| format!("send MCP HTTP request: {error}"))?;
@@ -590,6 +635,28 @@ async fn post_json_rpc(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_string();
+    if questions.can_ask() && content_type.contains("text/event-stream") {
+        let mut stream = SseStream::new(response);
+        loop {
+            let event = stream.next_event().await?;
+            let Ok(message) = serde_json::from_str::<Value>(&event.data) else {
+                continue;
+            };
+            if let Some(answer) = questions.answer(&message).await {
+                post(&answer)
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(|error| format!("answer the MCP server: {error}"))?;
+            } else if message.get("id") == body.get("id") {
+                return Ok(HttpRpcResponse {
+                    body: Some(message),
+                    session_id: returned_session_id,
+                });
+            }
+        }
+    }
+
     let bytes = response
         .bytes()
         .await
@@ -604,9 +671,11 @@ async fn post_json_rpc(
     let body = if content_type.contains("text/event-stream") || looks_like_sse(&bytes) {
         let text = String::from_utf8(bytes.to_vec())
             .map_err(|error| format!("parse MCP SSE HTTP response: {error}"))?;
+        // Progress messages may come before the answer.
         sse_events_from_text(&text)
             .into_iter()
-            .find_map(|event| serde_json::from_str::<Value>(&event.data).ok())
+            .filter_map(|event| serde_json::from_str::<Value>(&event.data).ok())
+            .find(|message| message.get("id") == body.get("id") && message.get("method").is_none())
             .ok_or_else(|| "MCP SSE HTTP response missing JSON data".to_string())?
     } else {
         serde_json::from_slice(&bytes).map_err(|error| format!("parse MCP HTTP body: {error}"))?
@@ -758,10 +827,14 @@ fn rpc_notification(method: &str, params: Value) -> Value {
     })
 }
 
-fn initialize_params() -> Value {
+fn initialize_params(can_ask: bool) -> Value {
     serde_json::json!({
         "protocolVersion": PROTOCOL_VERSION,
-        "capabilities": {},
+        "capabilities": if can_ask {
+            serde_json::json!({ "elicitation": {} })
+        } else {
+            serde_json::json!({})
+        },
         "clientInfo": {
             "name": "arachne",
             "version": env!("CARGO_PKG_VERSION"),
@@ -785,6 +858,31 @@ fn rpc_result(value: Value, id: u64, method: &str) -> Result<Value, String> {
 
 fn rpc_response_id(value: &Value) -> Option<u64> {
     value.get("id").and_then(Value::as_u64)
+}
+
+/// The guarded client refuses this computer's own address. A tool server the
+/// user set up on exactly that address is meant, so it gets a plain client.
+/// That one follows no redirects. `run_tool_call` limits how long it waits.
+fn http_client_for(url: &str) -> reqwest::Client {
+    static LOCAL: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string));
+    if !matches!(
+        host.as_deref(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ) {
+        return crate::ssrf::provider_client().clone();
+    }
+    LOCAL
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+                .expect("the client has only valid settings")
+        })
+        .clone()
 }
 
 fn mcp_url(server: &McpServerConfig) -> Result<String, String> {
@@ -830,13 +928,9 @@ fn header_map(server: &McpServerConfig) -> Result<HeaderMap, String> {
 async fn write_message(writer: &mut ChildStdin, value: &Value) -> Result<(), String> {
     let body =
         serde_json::to_vec(value).map_err(|error| format!("serialize MCP request: {error}"))?;
-    let header = format!("Content-Length: {}\r\n\r\n", body.len());
+    // MCP puts one message on each line.
     writer
-        .write_all(header.as_bytes())
-        .await
-        .map_err(|error| format!("write MCP header: {error}"))?;
-    writer
-        .write_all(&body)
+        .write_all(&[body.as_slice(), b"\n"].concat())
         .await
         .map_err(|error| format!("write MCP body: {error}"))?;
     writer
@@ -859,6 +953,14 @@ async fn read_message(reader: &mut (impl AsyncRead + Unpin)) -> Result<Value, St
         header.push(byte[0]);
         if header.ends_with(b"\r\n\r\n") {
             break;
+        }
+        // One message per line is the standard. Some older servers announce
+        // the length first, as language servers do.
+        if byte[0] == b'\n' && !header.to_ascii_lowercase().starts_with(b"content-") {
+            if let Ok(message) = serde_json::from_slice(&header) {
+                return Ok(message);
+            }
+            header.clear();
         }
     }
 
@@ -892,6 +994,13 @@ fn tool_result(
         .into_iter()
         .map(|content| match (content.kind.as_str(), content.text) {
             ("text", Some(text)) => text,
+            ("image", _) => {
+                let part = |name: &str| content.rest.get(name).and_then(Value::as_str);
+                crate::tool_images::keep(
+                    part("mimeType").unwrap_or_default(),
+                    part("data").unwrap_or_default(),
+                )
+            }
             _ => serde_json::to_string(&content.rest).unwrap_or_else(|_| "{}".to_string()),
         })
         .collect::<Vec<_>>()
@@ -1029,25 +1138,13 @@ import sys
 call_count = 0
 
 def read_message():
-    header = b""
-    while not header.endswith(b"\r\n\r\n"):
-        byte = sys.stdin.buffer.read(1)
-        if not byte:
-            sys.exit(0)
-        header += byte
-    length = None
-    for line in header.decode().splitlines():
-        if line.lower().startswith("content-length:"):
-            length = int(line.split(":", 1)[1].strip())
-            break
-    if length is None:
-        sys.exit(1)
-    return json.loads(sys.stdin.buffer.read(length))
+    line = sys.stdin.buffer.readline()
+    if not line:
+        sys.exit(0)
+    return json.loads(line)
 
 def write_message(value):
-    body = json.dumps(value).encode()
-    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode())
-    sys.stdout.buffer.write(body)
+    sys.stdout.buffer.write(json.dumps(value).encode() + b"\n")
     sys.stdout.buffer.flush()
 
 while True:

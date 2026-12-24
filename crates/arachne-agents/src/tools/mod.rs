@@ -533,9 +533,22 @@ pub async fn run_tool_async_sandboxed(
                 "MCP tools are only available in build mode".to_string(),
             );
         }
+        let check = ctx
+            .permissions
+            .check_async(crate::permission_v2::CheckRequest {
+                permission: "mcp".to_string(),
+                pattern: call.name.clone(),
+                tool: call.name.clone(),
+                always: vec![call.name.clone()],
+                request_id: None,
+            })
+            .await;
+        if let Err(error) = check {
+            return failure(&call.name, format!("{error}"));
+        }
         return runtime
             .mcp_manager
-            .run_tool_call(call, &runtime.runtime_config)
+            .run_tool_call_for(call, &runtime.runtime_config, Some(&ctx.permissions))
             .await;
     }
 
@@ -782,13 +795,21 @@ pub async fn run_tool_sandboxed(call: &ToolCall, ctx: &SandboxedContext) -> Tool
     // default rules work even when the LLM uses an alias.
     let permission = permission_for_tool(&call.name);
     let pattern = pattern_for(&call.name, call);
-    let check = ctx.permissions.check(crate::permission_v2::CheckRequest {
-        permission: permission.to_string(),
-        pattern,
-        tool: call.name.clone(),
-        always: vec![],
-        request_id: None,
-    });
+    // "Always" covers all edits, but only the same command.
+    let always = match permission {
+        "bash" => pattern.clone(),
+        _ => "*".to_string(),
+    };
+    let check = ctx
+        .permissions
+        .check_async(crate::permission_v2::CheckRequest {
+            permission: permission.to_string(),
+            pattern,
+            tool: call.name.clone(),
+            always: vec![always],
+            request_id: None,
+        })
+        .await;
     if let Err(error) = check {
         return failure(&call.name, format!("{error}"));
     }

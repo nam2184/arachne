@@ -218,6 +218,7 @@ pub fn default_ruleset() -> PermissionRuleset {
         PermissionRule::allow("todo", "*"),
         PermissionRule::allow("todowrite", "*"),
         PermissionRule::allow("plan", "*"),
+        PermissionRule::allow("mcp", "*"),
         // Deny .env* by default for read.
         PermissionRule::deny("read", "*.env"),
         PermissionRule::deny("read", "*.env.*"),
@@ -225,6 +226,8 @@ pub fn default_ruleset() -> PermissionRuleset {
         // External directory and doom loop require explicit approval.
         PermissionRule::ask("external_directory", "*"),
         PermissionRule::ask("doom_loop", "*"),
+        // A tool server asks because the user has to decide.
+        PermissionRule::ask(crate::mcp::questions::PERMISSION, "*"),
     ];
     PermissionRuleset { rules }
 }

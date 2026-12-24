@@ -7,6 +7,7 @@ use std::sync::{
 use arachne_agents::{
     llm::providers::{
         aisdk_provider_from_config,
+        catalog::CatalogProvider,
         minimax_token_plan::{
             MiniMaxTokenPlanProvider, DEFAULT_BASE_URL as MINIMAX_DEFAULT_BASE_URL,
         },
@@ -293,7 +294,7 @@ impl AgentService {
     }
 
     pub async fn refresh_provider(&self, name: &str) {
-        let mut config = match self.provider_service.get_config(name) {
+        let mut config = match self.provider_service.config_or_catalog(name) {
             Some(c) if c.enabled => c,
             _ => return,
         };
@@ -332,7 +333,10 @@ impl AgentService {
             }
             _ => match aisdk_provider_from_config(&config) {
                 Some(provider) => provider,
-                None => return,
+                None => match CatalogProvider::from_config(&config) {
+                    Some(provider) => Arc::new(provider),
+                    None => return,
+                },
             },
         };
 
