@@ -38,6 +38,19 @@ impl Database {
                 FOREIGN KEY (project_id) REFERENCES projects(id)
             );
 
+            CREATE TABLE IF NOT EXISTS subagents (
+                session_id TEXT PRIMARY KEY,
+                parent_id TEXT NOT NULL,
+                description TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                state TEXT NOT NULL,
+                result TEXT NOT NULL DEFAULT '',
+                run INTEGER NOT NULL DEFAULT 1,
+                -- 1 once the parent knows the result of this run.
+                is_reported INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (session_id) REFERENCES agent_sessions(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS session_groups (
                 id TEXT PRIMARY KEY,
                 name TEXT,
@@ -190,6 +203,7 @@ impl Database {
             "
             CREATE INDEX IF NOT EXISTS idx_sessions_project ON agent_sessions(project_id);
             CREATE INDEX IF NOT EXISTS idx_sessions_parent ON agent_sessions(parent_session_id);
+            CREATE INDEX IF NOT EXISTS idx_subagents_parent ON subagents(parent_id);
             CREATE INDEX IF NOT EXISTS idx_sessions_last_edited ON agent_sessions(last_edited_at);
             CREATE INDEX IF NOT EXISTS idx_session_groups_session ON session_group_sessions(session_id);
             CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);

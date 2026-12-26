@@ -169,7 +169,10 @@ impl<'a> Driver<'a> {
 }
 
 fn ask_in_terminal(request: &PermissionRequest) -> UserReply {
-    let what = request.patterns.join(", ");
+    let mut what = request.patterns.join(", ");
+    if request.metadata.as_ref().is_some_and(|data| data["subagent"].is_string()) {
+        what.push_str(" (asked by a subagent)");
+    }
     if !std::io::stdin().is_terminal() {
         eprintln!("refused {}: {what} (use --mode build to allow it)", request.tool);
         return UserReply::Reject;
@@ -210,6 +213,7 @@ pub struct Chat {
 const HELP: &str = "\
 /model <provider> <model>  use another model
 /mode <plan|ask|build>     look only, ask first, or work without asking
+/tasks                     the subagents of this session
 /exit                      leave; the session stays";
 
 pub fn run(app: &mut ArachneApp, args: Chat) -> Result<()> {
@@ -252,6 +256,11 @@ pub fn run(app: &mut ArachneApp, args: Chat) -> Result<()> {
                 }
                 Err(_) => Err(anyhow::anyhow!("the modes are plan, ask and build")),
             },
+            ["/tasks"] => driver.runtime.subagents(&id).map_err(anyhow::Error::msg).map(|all| {
+                for subagent in all {
+                    eprintln!("{} [{:?}] {}", subagent.id, subagent.state, subagent.description);
+                }
+            }),
             ["/model", provider, model] => {
                 switch(app, &id, Some(provider.to_string()), Some(model.to_string()))
             }
@@ -259,7 +268,10 @@ pub fn run(app: &mut ArachneApp, args: Chat) -> Result<()> {
                 Err(anyhow::anyhow!("unknown command\n{HELP}"))
             }
             _ => driver
-                .turn(&id, line.to_string(), mode, Arc::new(show))
+                .turn(&id, line.to_string(), mode, {
+                    let main = id.clone();
+                    Arc::new(move |event| show(&main, event))
+                })
                 .map(|end| {
                     println!();
                     if end == TurnEnd::Stopped {
@@ -285,10 +297,14 @@ fn switch(
         .map_err(anyhow::Error::msg)
 }
 
-fn show(event: SessionRunEvent) {
-    let SessionRunEvent::Llm { event, .. } = event else {
+fn show(main: &str, event: SessionRunEvent) {
+    let SessionRunEvent::Llm { session_id, event, .. } = event else {
         return;
     };
+    // Subagents would talk through each other.
+    if session_id != main {
+        return;
+    }
     match event {
         LlmEvent::TextDelta { text, .. } => {
             print!("{text}");

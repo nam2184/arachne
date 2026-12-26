@@ -1,8 +1,9 @@
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
+use std::process::Stdio;
 use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
 
 #[derive(Debug, Clone)]
 pub struct ShellPolicy {
@@ -71,117 +72,167 @@ impl std::error::Error for ShellError {}
 
 /// Run a shell command under the policy. The command is executed via
 /// `/bin/sh -c` (or `cmd /C` on Windows). The policy's cwd is enforced
-/// regardless of what the LLM asked for. Output is truncated to
-/// `max_output_bytes`. The timeout is enforced via a watchdog thread that
-/// kills the child if it exceeds the budget.
-pub fn run_shell(command: &str, policy: &ShellPolicy) -> Result<ShellOutput, ShellError> {
+/// regardless of what the LLM asked for. Each output stream is truncated to
+/// `max_output_bytes`.
+///
+/// At the timeout the command ends together with everything it started. The
+/// same happens when the caller drops the future, which is how a stop works.
+pub async fn run_shell(command: &str, policy: &ShellPolicy) -> Result<ShellOutput, ShellError> {
     if command.trim().is_empty() {
         return Err(ShellError::Sandbox("empty command".to_string()));
     }
 
-    let mut cmd = if cfg!(windows) {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", command]);
-        cmd
-    } else {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", command]);
-        cmd
-    };
-    cmd.current_dir(&policy.cwd);
-    // Critical: pipe stdout/stderr so we can capture them. Without this,
-    // the child inherits the parent's fds and wait_with_output reads nothing.
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    // Replace the entire env with the policy's.
-    cmd.env_clear();
-    for (k, v) in &policy.env {
-        cmd.env(k, v);
-    }
+    let mut cmd = shell_command(command);
+    cmd.current_dir(&policy.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Replace the entire env with the policy's.
+        .env_clear()
+        .envs(policy.env.iter().map(|(key, value)| (key, value)));
 
-    let child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return Ok(ShellOutput {
-                exit: ShellExit::SpawnFailed,
-                stdout: String::new(),
-                stderr: format!("failed to spawn shell: {e}"),
-            });
-        }
-    };
-
-    let (tx, rx) = mpsc::channel::<()>();
-    let child_pid = child.id();
-
-    // Watchdog: kill the child if the timeout elapses.
-    let timeout = policy.timeout;
-    let watchdog = thread::spawn(move || {
-        if rx.recv_timeout(timeout).is_ok() {
-            return;
-        }
-        // Timeout: best-effort kill. The child may have already exited.
-        #[cfg(unix)]
-        {
-            use std::process::Command as Cmd;
-            let _ = Cmd::new("kill")
-                .arg("-9")
-                .arg(child_pid.to_string())
-                .status();
-        }
-        #[cfg(windows)]
-        {
-            use std::process::Command as Cmd;
-            let _ = Cmd::new("taskkill")
-                .args(["/F", "/PID", &child_pid.to_string()])
-                .status();
-        }
-    });
-
-    let output = match child.wait_with_output() {
-        Ok(out) => out,
-        Err(e) => {
-            let _ = tx.send(());
-            return Ok(ShellOutput {
-                exit: ShellExit::SpawnFailed,
-                stdout: String::new(),
-                stderr: format!("failed to wait on child: {e}"),
-            });
-        }
-    };
-    let _ = tx.send(());
-
-    // Join the watchdog so it doesn't leak.
-    let _ = watchdog.join();
-
-    let stdout = truncate(
-        &String::from_utf8_lossy(&output.stdout),
-        policy.max_output_bytes,
-    );
-    let stderr = truncate(
-        &String::from_utf8_lossy(&output.stderr),
-        policy.max_output_bytes,
-    );
-
-    let exit = match output.status.code() {
-        Some(0) => ShellExit::Success,
-        Some(code) => ShellExit::NonZero(code),
-        None => ShellExit::Killed,
-    };
-    Ok(ShellOutput {
-        exit,
-        stdout,
+    let failed = |stderr: String| ShellOutput {
+        exit: ShellExit::SpawnFailed,
+        stdout: String::new(),
         stderr,
+    };
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => return Ok(failed(format!("failed to spawn shell: {error}"))),
+    };
+    let mut tree = ProcessTree::of(&child);
+
+    let max = policy.max_output_bytes;
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let (out, err) = (child.stdout.take(), child.stderr.take());
+    let finished = tokio::time::timeout(policy.timeout, async {
+        tokio::join!(collect(out, &mut stdout, max), collect(err, &mut stderr, max));
+        child.wait().await
     })
+    .await;
+
+    let exit = match finished {
+        Ok(Ok(status)) => {
+            tree.release();
+            match status.code() {
+                Some(0) => ShellExit::Success,
+                Some(code) => ShellExit::NonZero(code),
+                None => ShellExit::Killed,
+            }
+        }
+        Ok(Err(error)) => return Ok(failed(format!("failed to wait on child: {error}"))),
+        Err(_) => {
+            tree.end();
+            // Collect the exit status, so that nothing is left behind.
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            ShellExit::TimedOut
+        }
+    };
+    Ok(ShellOutput { exit, stdout: bounded(&stdout, max), stderr: bounded(&stderr, max) })
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
+#[cfg(windows)]
+fn shell_command(command: &str) -> Command {
+    let mut cmd = Command::new("cmd");
+    // cmd does not read quotes the way other programs do, so the text goes as it is.
+    cmd.arg("/C").raw_arg(command);
+    cmd
+}
+
+#[cfg(not(windows))]
+fn shell_command(command: &str) -> Command {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", command]).process_group(0);
+    cmd
+}
+
+/// Reads to the end, but keeps only the start.
+async fn collect(stream: Option<impl AsyncRead + Unpin>, kept: &mut Vec<u8>, max: usize) {
+    let Some(mut stream) = stream else { return };
+    let mut buffer = [0; 8192];
+    while let Ok(read @ 1..) = stream.read(&mut buffer).await {
+        // One byte more than allowed shows that something was left out.
+        let room = (max + 1).saturating_sub(kept.len()).min(read);
+        kept.extend_from_slice(&buffer[..room]);
     }
-    let mut out = s[..max].to_string();
-    out.push_str("\n...[truncated]");
-    out
+}
+
+fn bounded(bytes: &[u8], max: usize) -> String {
+    if bytes.len() <= max {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let end = (0..=max).rev().find(|&end| bytes[end] & 0xC0 != 0x80).unwrap_or(0);
+    format!("{}\n...[truncated]", String::from_utf8_lossy(&bytes[..end]))
+}
+
+/// A command and all the programs it started. They end with it, unless it
+/// finished by itself: a server that it left in the background may go on.
+#[cfg(windows)]
+struct ProcessTree(Option<std::os::windows::io::OwnedHandle>);
+
+#[cfg(windows)]
+impl ProcessTree {
+    fn of(child: &Child) -> Self {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+        let Some(process) = child.raw_handle() else {
+            return Self(None);
+        };
+        // SAFETY: both arguments may be null. The new handle has no other owner.
+        let job = unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Self(None);
+            }
+            OwnedHandle::from_raw_handle(job)
+        };
+        // SAFETY: `job` and `process` are open while they are borrowed here.
+        let assigned = unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) };
+        Self((assigned != 0).then_some(job))
+    }
+
+    fn end(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+
+        if let Some(job) = self.0.take() {
+            // SAFETY: `job` is open until the end of this block.
+            unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
+        }
+    }
+
+    fn release(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(unix)]
+struct ProcessTree(Option<libc::pid_t>);
+
+#[cfg(unix)]
+impl ProcessTree {
+    fn of(child: &Child) -> Self {
+        Self(child.id().and_then(|id| libc::pid_t::try_from(id).ok()))
+    }
+
+    fn end(&mut self) {
+        if let Some(group) = self.0.take() {
+            // SAFETY: only sends a signal. The child leads this group, and it
+            // was not waited for yet, so its id is still its own.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+    }
+
+    fn release(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        self.end();
+    }
 }
 
 /// Sanity-check that the policy is sensible. Returns Err if cwd doesn't
@@ -202,8 +253,6 @@ pub fn validate(policy: &ShellPolicy) -> Result<(), ShellError> {
     Ok(())
 }
 
-// (No more helper types needed; the channel is just `()`.)
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,19 +262,19 @@ mod tests {
         ShellPolicy::new(dir).with_timeout(Duration::from_secs(10))
     }
 
-    #[test]
-    fn runs_simple_command() {
+    #[tokio::test]
+    async fn runs_simple_command() {
         let dir = tempfile::tempdir().unwrap();
-        let out = run_shell("echo hello", &policy_for(dir.path())).unwrap();
+        let out = run_shell("echo hello", &policy_for(dir.path())).await.unwrap();
         assert_eq!(out.exit, ShellExit::Success);
         assert!(out.stdout.contains("hello"));
     }
 
-    #[test]
-    fn enforces_cwd() {
+    #[tokio::test]
+    async fn enforces_cwd() {
         let dir = tempfile::tempdir().unwrap();
         let policy = policy_for(dir.path());
-        let out = run_shell("pwd", &policy).unwrap();
+        let out = run_shell("pwd", &policy).await.unwrap();
         // pwd returns the canonicalized path; both forms should be acceptable.
         let actual = std::fs::canonicalize(dir.path()).unwrap();
         assert!(
@@ -234,56 +283,106 @@ mod tests {
         );
     }
 
-    #[test]
-    fn captures_non_zero_exit() {
+    #[tokio::test]
+    async fn captures_non_zero_exit() {
         let dir = tempfile::tempdir().unwrap();
-        let out = run_shell("false", &policy_for(dir.path())).unwrap();
+        let out = run_shell("false", &policy_for(dir.path())).await.unwrap();
         assert_eq!(out.exit, ShellExit::NonZero(1));
     }
 
-    #[test]
-    fn captures_stderr() {
+    #[tokio::test]
+    async fn captures_stderr() {
         let dir = tempfile::tempdir().unwrap();
-        let out = run_shell("echo error >&2; exit 3", &policy_for(dir.path())).unwrap();
+        let out = run_shell("echo error >&2; exit 3", &policy_for(dir.path())).await.unwrap();
         assert_eq!(out.exit, ShellExit::NonZero(3));
         assert!(out.stderr.contains("error"));
     }
 
-    #[test]
-    fn times_out_long_running_command() {
+    #[tokio::test]
+    async fn times_out_long_running_command() {
         let dir = tempfile::tempdir().unwrap();
         let policy = policy_for(dir.path()).with_timeout(Duration::from_millis(300));
-        // `sleep 5` should exceed the 300ms timeout.
-        let out = run_shell("sleep 5", &policy).unwrap();
-        // The watchdog should kill the child; the result is either NonZero
-        // (killed signal) or TimedOut (depending on platform timing).
-        assert!(
-            matches!(
-                out.exit,
-                ShellExit::Killed | ShellExit::NonZero(_) | ShellExit::TimedOut
-            ),
-            "expected kill/timeout, got {:?}",
-            out.exit
-        );
+        let started = std::time::Instant::now();
+        let out = run_shell(&slow_child("late.txt"), &policy).await.unwrap();
+        assert_eq!(out.exit, ShellExit::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // The program that the shell started ended as well.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!dir.path().join("late.txt").exists());
+    }
+
+    /// A command whose child writes a file after two seconds.
+    fn slow_child(file: &str) -> String {
+        if cfg!(windows) {
+            format!(r#"cmd /C "ping -n 3 127.0.0.1 >nul & echo late> {file}" & echo end"#)
+        } else {
+            format!("sh -c 'sleep 2; echo late > {file}'; echo end")
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_call_ends_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = policy_for(dir.path());
+        let command = slow_child("late.txt");
+        let run = run_shell(&command, &policy);
+        assert!(tokio::time::timeout(Duration::from_millis(500), run).await.is_err());
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!dir.path().join("late.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn commands_leave_the_worker_threads_free() {
+        // One thread for everything: a blocking wait would stop the clock below.
+        let dir = tempfile::tempdir().unwrap();
+        let policy = policy_for(dir.path());
+        let command = slow_child("done.txt");
+        let run = run_shell(&command, &policy);
+        let ticks = async {
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            _ = run => panic!("the command finished first"),
+            () = ticks => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn quotes_reach_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = r#"git -c "alias.say=!echo one two" say "three four""#;
+        let mut policy = policy_for(dir.path());
+        policy.max_output_bytes = 1000;
+        let out = run_shell(command, &policy).await.unwrap();
+        assert_eq!(out.stdout.trim(), "one two three four", "{}", out.stderr);
     }
 
     #[test]
-    fn empty_command_is_rejected() {
+    fn a_cut_never_splits_a_character() {
+        assert_eq!(bounded("aéb".as_bytes(), 2), "a\n...[truncated]");
+        assert_eq!(bounded("aéb".as_bytes(), 3), "aé\n...[truncated]");
+        assert_eq!(bounded("aéb".as_bytes(), 4), "aéb");
+    }
+
+    #[tokio::test]
+    async fn empty_command_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        let result = run_shell("   ", &policy_for(dir.path()));
+        let result = run_shell("   ", &policy_for(dir.path())).await;
         assert!(result.is_err());
     }
 
-    #[test]
-    fn truncates_long_output() {
+    #[tokio::test]
+    async fn truncates_long_output() {
         let dir = tempfile::tempdir().unwrap();
         let policy = policy_for(dir.path()).with_max_output_bytes(10);
-        let out = run_shell("yes | head -n 100", &policy).unwrap();
+        let out = run_shell("yes | head -n 100", &policy).await.unwrap();
         assert!(out.stdout.contains("[truncated]"));
     }
 
-    #[test]
-    fn env_scrubbing_removes_secrets() {
+    #[tokio::test]
+    async fn env_scrubbing_removes_secrets() {
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("OPENAI_API_KEY_FOR_TEST", "sk-should-not-leak");
         let env: Vec<_> = std::env::vars_os()
@@ -294,7 +393,7 @@ mod tests {
             )))
             .collect();
         let policy = policy_for(dir.path()).with_env(crate::sandbox::env::scrub_env(&env));
-        let out = run_shell("env | grep OPENAI || true", &policy).unwrap();
+        let out = run_shell("env | grep OPENAI || true", &policy).await.unwrap();
         assert!(!out.stdout.contains("sk-should-not-leak"));
         std::env::remove_var("OPENAI_API_KEY_FOR_TEST");
     }

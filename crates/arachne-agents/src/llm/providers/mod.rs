@@ -16,6 +16,18 @@ use super::request::{LlmError, LlmRequest, LlmResponse};
 /// tool error so it can self-correct.
 pub type ToolDispatcherFn = dyn Fn(&str, serde_json::Value) -> Result<String, String> + Send + Sync;
 
+/// Runs the tools of one request, for providers whose stream does that itself.
+/// It belongs to the request, not to the provider: sessions share a provider,
+/// and each one's tools work in its own folder, with its own permissions.
+#[derive(Clone)]
+pub struct ToolDispatcher(pub Arc<ToolDispatcherFn>);
+
+impl std::fmt::Debug for ToolDispatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ToolDispatcher")
+    }
+}
+
 pub mod catalog;
 pub(crate) mod error_parsing;
 mod http;
@@ -81,14 +93,6 @@ pub trait LlmProvider: Send + Sync {
     fn uses_codex_oauth_endpoint(&self) -> bool {
         false
     }
-
-    /// Set the harness-side tool dispatcher. The SDK provider
-    /// stores this on a per-stream basis so the AI SDK's
-    /// `handle_tool_call` loop routes through our v2 permission
-    /// service, doom-loop detector, and sandboxed `run_tool_*`
-    /// paths. Backends that don't run their own tool-execution
-    /// loop (the HTTP backend) inherit the no-op default.
-    fn set_tool_dispatcher(&self, _dispatcher: Arc<ToolDispatcherFn>) {}
 }
 
 pub struct LlmStream {

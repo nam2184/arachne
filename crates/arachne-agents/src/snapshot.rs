@@ -109,6 +109,9 @@ impl SnapshotLocks {
     fn lock_for(&self, worktree: &Path) -> Arc<Mutex<()>> {
         let key = snapshot_lock_key(worktree);
         let mut locks = self.locks.lock();
+        // A lock that somebody holds has a second owner. Nobody gets a new
+        // one while the map is locked, so the others can go.
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         locks.entry(key).or_default().clone()
     }
 }
@@ -431,6 +434,17 @@ fn nul_list(files: &[String]) -> String {
 mod tests {
     use super::*;
     use chrono::Utc;
+
+    #[test]
+    fn locks_stay_only_while_somebody_holds_them() {
+        let locks = SnapshotLocks::default();
+        let held = locks.lock_for(Path::new("held"));
+        for number in 0..100 {
+            locks.lock_for(Path::new(&number.to_string()));
+        }
+        assert!(Arc::ptr_eq(&held, &locks.lock_for(Path::new("held"))));
+        assert!(locks.locks.lock().len() <= 2);
+    }
 
     fn session(dir: &Path) -> AgentSession {
         AgentSession {

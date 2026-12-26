@@ -6,8 +6,7 @@ use ipnet::IpNet;
 pub enum NetworkPolicyError {
     /// URL is malformed or non-HTTP(S).
     InvalidUrl(String),
-    /// URL host is a name that resolves to a blocked IP (loopback, private,
-    /// link-local, etc.).
+    /// The SSRF rules refuse the host.
     BlockedHost(String),
     /// URL host is a literal IP that is in a blocked range.
     BlockedIp(IpAddr),
@@ -76,6 +75,10 @@ impl NetworkPolicy {
     }
 
     /// Validate a URL. Returns the parsed host string and port.
+    ///
+    /// This looks only at the URL. The clients in [`crate::ssrf`] check every
+    /// address that a name leads to when they connect, so a lookup here would
+    /// block the caller and prove nothing about the connection made later.
     pub fn validate(&self, url: &str) -> Result<(String, Option<u16>), NetworkPolicyError> {
         if !self.ssrf_guard {
             return parse_host(url).ok_or_else(|| NetworkPolicyError::InvalidUrl(url.to_string()));
@@ -89,12 +92,8 @@ impl NetworkPolicy {
             }
             return Ok((host, port));
         }
-        // Hostname: try to resolve and check.
-        if let Some(ip) = resolve_host_sync(&host) {
-            if is_blocked_ip(ip) {
-                return Err(NetworkPolicyError::BlockedIp(ip));
-            }
-        }
+        crate::ssrf::check_url(url)
+            .map_err(|denied| NetworkPolicyError::BlockedHost(denied.to_string()))?;
         Ok((host, port))
     }
 }
@@ -117,15 +116,6 @@ fn parse_host(url: &str) -> Option<(String, Option<u16>)> {
         }
     }
     Some((host_port.to_string(), None))
-}
-
-fn resolve_host_sync(host: &str) -> Option<IpAddr> {
-    use std::net::ToSocketAddrs;
-    let addrs = (host, 0).to_socket_addrs().ok()?;
-    for addr in addrs {
-        return Some(addr.ip());
-    }
-    None
 }
 
 #[cfg(test)]
@@ -223,10 +213,6 @@ mod tests {
 
     #[test]
     fn validate_allows_public_dns() {
-        // 8.8.8.8 resolves to a public IP; we won't actually do DNS here,
-        // but the URL with a hostname should pass if DNS resolves to a
-        // public IP. We can at least check the policy doesn't reject the
-        // hostname syntactically.
         let policy = NetworkPolicy::new();
         let result = policy.validate("https://example.com/path");
         assert!(result.is_ok());

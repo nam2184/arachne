@@ -141,7 +141,7 @@ pub fn run() {
     let permission_map = Arc::new(PermissionMap::new());
     let permission_map_for_setup = Arc::clone(&permission_map);
     let ui_command_service = Arc::new(UiCommandService::new());
-    let subagent_registry = SubagentRegistry::new(db_path.clone());
+    let subagent_registry = SubagentRegistry::new();
 
     let agent_service = AgentService::new(
         Arc::clone(&session_service),

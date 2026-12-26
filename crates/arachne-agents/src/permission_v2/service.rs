@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,9 @@ struct PendingEntry {
 /// approved rules are scoped to that session.
 pub struct PermissionService {
     session_id: String,
+    /// The subagent of `session_id` that these permissions are for, if any.
+    subagent: Option<String>,
+    subagents: RwLock<Vec<Weak<PermissionService>>>,
     base_ruleset: RwLock<PermissionRuleset>,
     approved: RwLock<Vec<PermissionRule>>,
     external_roots: RwLock<Vec<PathBuf>>,
@@ -64,6 +67,8 @@ impl PermissionService {
         let (request_tx, request_rx) = mpsc::unbounded_channel();
         let service = Arc::new(Self {
             session_id: session_id.into(),
+            subagent: None,
+            subagents: RwLock::default(),
             base_ruleset: RwLock::new(base_ruleset),
             approved: RwLock::new(Vec::new()),
             external_roots: RwLock::new(Vec::new()),
@@ -85,20 +90,7 @@ impl PermissionService {
             request_id,
         } = request;
 
-        let rule = {
-            let approved_ruleset = PermissionRuleset {
-                rules: self.approved.read().clone(),
-            };
-            // Order matters: base first, approved later so they win (last-match wins).
-            let base_ruleset = self.base_ruleset.read();
-            PermissionRuleset::evaluate_merged(
-                &[&*base_ruleset, &approved_ruleset],
-                &permission,
-                &pattern,
-            )
-        };
-
-        match rule.action {
+        match self.action(&permission, &pattern) {
             PermissionAction::Allow => Ok(CheckOutcome::Allowed),
             PermissionAction::Deny => Err(CheckError::Denied {
                 permission,
@@ -112,7 +104,7 @@ impl PermissionService {
                     permission,
                     patterns: vec![pattern],
                     tool,
-                    metadata: None,
+                    metadata: self.metadata(),
                     always,
                 };
                 self.ask(req)
@@ -122,25 +114,26 @@ impl PermissionService {
 
     fn ask(&self, request: PermissionRequest) -> Result<CheckOutcome, CheckError> {
         let id = request.id.clone();
+        let (_question, reply) = self.put_question(request)?;
+        outcome(id, reply.blocking_recv())
+    }
+
+    /// Hands the question to the front end. It is withdrawn when the returned
+    /// `Question` goes, for example because the user stopped the run.
+    fn put_question(
+        &self,
+        request: PermissionRequest,
+    ) -> Result<(Question<'_>, oneshot::Receiver<UserReply>), CheckError> {
+        let id = request.id.clone();
         let (reply_tx, reply_rx) = oneshot::channel();
-        {
-            let mut pending = self.pending.write();
-            pending.insert(
-                id.clone(),
-                PendingEntry {
-                    request: request.clone(),
-                    reply_tx,
-                },
-            );
-        }
+        self.pending
+            .write()
+            .insert(id.clone(), PendingEntry { request: request.clone(), reply_tx });
+        let question = Question { service: self, id: id.clone() };
         if self.request_tx.send(request).is_err() {
-            self.pending.write().remove(&id);
             return Err(CheckError::Rejected { id });
         }
-        match reply_rx.blocking_recv() {
-            Ok(UserReply::Once) | Ok(UserReply::Always) => Ok(CheckOutcome::Allowed),
-            Ok(UserReply::Reject) | Err(_) => Err(CheckError::Rejected { id }),
-        }
+        Ok((question, reply_rx))
     }
 
     /// Async variant of `check`. Useful when the caller is in an async context.
@@ -153,20 +146,7 @@ impl PermissionService {
             request_id,
         } = request;
 
-        let rule = {
-            let approved_ruleset = PermissionRuleset {
-                rules: self.approved.read().clone(),
-            };
-            // Order matters: base first, approved later so they win (last-match wins).
-            let base_ruleset = self.base_ruleset.read();
-            PermissionRuleset::evaluate_merged(
-                &[&*base_ruleset, &approved_ruleset],
-                &permission,
-                &pattern,
-            )
-        };
-
-        match rule.action {
+        match self.action(&permission, &pattern) {
             PermissionAction::Allow => Ok(CheckOutcome::Allowed),
             PermissionAction::Deny => Err(CheckError::Denied {
                 permission,
@@ -180,7 +160,7 @@ impl PermissionService {
                     permission,
                     patterns: vec![pattern],
                     tool,
-                    metadata: None,
+                    metadata: self.metadata(),
                     always,
                 };
                 self.ask_async(req).await
@@ -190,24 +170,88 @@ impl PermissionService {
 
     async fn ask_async(&self, request: PermissionRequest) -> Result<CheckOutcome, CheckError> {
         let id = request.id.clone();
-        let (reply_tx, reply_rx) = oneshot::channel();
-        {
-            let mut pending = self.pending.write();
-            pending.insert(
-                id.clone(),
-                PendingEntry {
-                    request: request.clone(),
-                    reply_tx,
-                },
-            );
+        let (_question, reply) = self.put_question(request)?;
+        outcome(id, reply.await)
+    }
+
+    /// Checks a change to several files: refused when one of them is, and one
+    /// question for all of them when the user has to decide.
+    pub async fn check_all(
+        &self,
+        permission: &str,
+        patterns: Vec<String>,
+        tool: &str,
+    ) -> Result<CheckOutcome, CheckError> {
+        let mut must_ask = false;
+        for pattern in &patterns {
+            match self.action(permission, pattern) {
+                PermissionAction::Allow => {}
+                PermissionAction::Ask => must_ask = true,
+                PermissionAction::Deny => {
+                    return Err(CheckError::Denied {
+                        permission: permission.to_string(),
+                        pattern: pattern.clone(),
+                    })
+                }
+            }
         }
-        if self.request_tx.send(request).is_err() {
-            self.pending.write().remove(&id);
-            return Err(CheckError::Rejected { id });
+        if !must_ask {
+            return Ok(CheckOutcome::Allowed);
         }
-        match reply_rx.await {
-            Ok(UserReply::Once) | Ok(UserReply::Always) => Ok(CheckOutcome::Allowed),
-            Ok(UserReply::Reject) | Err(_) => Err(CheckError::Rejected { id }),
+        self.ask_async(PermissionRequest {
+            id: RequestId(Uuid::new_v4().to_string()),
+            session_id: self.session_id.clone(),
+            permission: permission.to_string(),
+            patterns,
+            tool: tool.to_string(),
+            metadata: self.metadata(),
+            always: vec!["*".to_string()],
+        })
+        .await
+    }
+
+    /// Order matters: base first, approved later so they win (last-match wins).
+    fn action(&self, permission: &str, pattern: &str) -> PermissionAction {
+        let approved = PermissionRuleset { rules: self.approved.read().clone() };
+        let base = self.base_ruleset.read();
+        PermissionRuleset::evaluate_merged(&[&*base, &approved], permission, pattern).action
+    }
+
+    fn metadata(&self) -> Option<serde_json::Value> {
+        let subagent = self.subagent.as_ref()?;
+        Some(serde_json::json!({ "subagent": subagent }))
+    }
+
+    /// Permissions for a subagent. It starts with what this session may do. Its
+    /// questions reach the user as questions of this session, and an answer
+    /// given here finds them.
+    pub fn for_subagent(self: &Arc<Self>, subagent_id: &str) -> Arc<Self> {
+        let service = Arc::new(Self {
+            session_id: self.session_id.clone(),
+            subagent: Some(subagent_id.to_string()),
+            subagents: RwLock::default(),
+            base_ruleset: RwLock::new(self.base_ruleset()),
+            approved: RwLock::new(self.approved.read().clone()),
+            external_roots: RwLock::default(),
+            pending: RwLock::default(),
+            request_tx: self.request_tx.clone(),
+        });
+        let mut subagents = self.subagents.write();
+        subagents.retain(|other| other.strong_count() > 0);
+        subagents.push(Arc::downgrade(&service));
+        service
+    }
+
+    fn live_subagents(&self) -> Vec<Arc<Self>> {
+        self.subagents.read().iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// Answers every open question of this session with no. Those of its
+    /// subagents stay: they work on when this session stops.
+    pub fn reject_pending(&self) {
+        let pending = std::mem::take(&mut *self.pending.write());
+        for entry in pending.into_values() {
+            let _ = entry.reply_tx.send(UserReply::Reject);
         }
     }
 
@@ -249,20 +293,21 @@ impl PermissionService {
                 }
                 Ok(())
             }
-            None => Err(CheckError::NotFound {
-                id: request_id.clone(),
-            }),
+            None => self
+                .live_subagents()
+                .iter()
+                .find_map(|subagent| subagent.reply(request_id, reply).ok())
+                .ok_or_else(|| CheckError::NotFound { id: request_id.clone() }),
         }
     }
 
     /// List all currently pending requests. Used by the frontend to render
     /// prompts for sessions that aren't actively asking.
     pub fn list_pending(&self) -> Vec<PermissionRequest> {
-        self.pending
-            .read()
-            .values()
-            .map(|e| e.request.clone())
-            .collect()
+        let mut pending: Vec<_> =
+            self.pending.read().values().map(|entry| entry.request.clone()).collect();
+        pending.extend(self.live_subagents().iter().flat_map(|subagent| subagent.list_pending()));
+        pending
     }
 
     /// Number of approved rules accumulated so far.
@@ -292,6 +337,25 @@ impl PermissionService {
 
     pub fn replace_base_ruleset(&self, ruleset: PermissionRuleset) {
         *self.base_ruleset.write() = ruleset;
+    }
+}
+
+/// An open question. Dropping it withdraws the question.
+struct Question<'a> {
+    service: &'a PermissionService,
+    id: RequestId,
+}
+
+impl Drop for Question<'_> {
+    fn drop(&mut self) {
+        self.service.pending.write().remove(&self.id);
+    }
+}
+
+fn outcome<E>(id: RequestId, reply: Result<UserReply, E>) -> Result<CheckOutcome, CheckError> {
+    match reply {
+        Ok(UserReply::Once | UserReply::Always) => Ok(CheckOutcome::Allowed),
+        Ok(UserReply::Reject) | Err(_) => Err(CheckError::Rejected { id }),
     }
 }
 
@@ -350,6 +414,48 @@ mod tests {
     ) {
         let ruleset = PermissionRuleset { rules };
         PermissionService::new("test-session", ruleset)
+    }
+
+    fn git(pattern: &str) -> CheckRequest {
+        CheckRequest {
+            permission: "bash".to_string(),
+            pattern: pattern.to_string(),
+            tool: "bash".to_string(),
+            always: vec![pattern.to_string()],
+            request_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_nobody_waits_for_is_withdrawn() {
+        let (service, mut requests) = make_service(vec![PermissionRule::ask("bash", "*")]);
+        {
+            let waiting = service.check_async(git("git status"));
+            tokio::pin!(waiting);
+            tokio::select! {
+                _ = &mut waiting => panic!("nobody answered"),
+                _ = requests.recv() => {}
+            }
+            assert_eq!(service.list_pending().len(), 1);
+        }
+        assert!(service.list_pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_subagent_asks_through_its_parent() {
+        let (parent, mut requests) = make_service(vec![PermissionRule::ask("bash", "*")]);
+        let child = parent.for_subagent("task-1");
+        let answer = async {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.session_id, "test-session");
+            assert_eq!(request.metadata.unwrap()["subagent"], "task-1");
+            // Stopping the parent's answer leaves the question open.
+            parent.reject_pending();
+            assert_eq!(parent.list_pending().len(), 1);
+            parent.reply(&request.id, UserReply::Once).unwrap();
+        };
+        let (allowed, ()) = tokio::join!(child.check_async(git("git status")), answer);
+        assert_eq!(allowed, Ok(CheckOutcome::Allowed));
     }
 
     #[test]
@@ -465,6 +571,7 @@ mod tests {
         // Drain pending requests and reply reject on the first.
         let first = rx.blocking_recv().expect("first req");
         assert_eq!(first.tool, "bash");
+        rx.blocking_recv().expect("second req");
         svc.reply(&first.id, UserReply::Reject).expect("reply");
         // Other pending should have been cleared and rejected.
         let r1 = h1.join().unwrap();

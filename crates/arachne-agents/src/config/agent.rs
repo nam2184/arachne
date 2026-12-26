@@ -11,7 +11,12 @@ pub struct AgentConfig {
     pub default_role: Option<String>,
     #[serde(default)]
     pub roles: BTreeMap<String, AgentRoleConfig>,
+    /// How many subagents run at once. More of them wait their turn.
+    #[serde(default)]
+    pub max_subagents: Option<usize>,
 }
+
+const DEFAULT_MAX_SUBAGENTS: usize = 4;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentRoleConfig {
@@ -50,9 +55,16 @@ pub struct RuntimeCompactionConfig {
 }
 
 impl AgentConfig {
+    pub fn max_subagents(&self) -> usize {
+        self.max_subagents.unwrap_or(DEFAULT_MAX_SUBAGENTS).max(1)
+    }
+
     pub fn merge(&mut self, next: Self) {
         if next.default_role.is_some() {
             self.default_role = next.default_role;
+        }
+        if next.max_subagents.is_some() {
+            self.max_subagents = next.max_subagents;
         }
         for (name, role) in next.roles {
             self.roles

@@ -4,7 +4,7 @@ mod openai_compatible;
 pub(crate) mod tool_registry;
 
 pub(super) use super::error_parsing;
-pub(super) use super::{LlmError, LlmProvider, LlmStream, ToolDispatcherFn};
+pub(super) use super::{LlmError, LlmProvider, LlmStream};
 pub use aisdk_provider::{
     api_key_env as aisdk_api_key_env, docs_url as aisdk_docs_url,
     provider_base_url_env as aisdk_provider_base_url_env,

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::events::{FinishReason, LlmEvent, ToolDefinition, Usage};
+use super::providers::ToolDispatcher;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmMessage {
@@ -145,6 +146,7 @@ pub struct LlmRequest {
     /// pins the request to the same backend shard and keeps the
     /// automatic prompt cache warm.
     pub session_id: Option<String>,
+    pub tool_dispatcher: Option<ToolDispatcher>,
 }
 
 impl LlmRequest {
@@ -160,6 +162,7 @@ impl LlmRequest {
             top_p: None,
             stop: None,
             session_id: None,
+            tool_dispatcher: None,
         }
     }
 

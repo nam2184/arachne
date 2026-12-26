@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,8 +52,6 @@ struct Open {
     mode: Mode,
     servers: BTreeMap<String, McpServerConfig>,
     is_quick: bool,
-    /// Tool calls without a result yet, oldest first.
-    calls: Vec<Call>,
 }
 
 #[derive(Clone)]
@@ -72,6 +71,10 @@ struct Server<'a> {
 #[derive(Default)]
 struct Client {
     open: Mutex<HashMap<String, Open>>,
+    /// Tool calls without a result yet, by session, oldest first.
+    calls: Mutex<HashMap<String, Vec<Call>>>,
+    /// The client asked for what subagents do, step by step.
+    shows_subagents: AtomicBool,
     /// Questions sent to the client, by the id of the request.
     questions: Mutex<HashMap<u64, (String, RequestId)>>,
 }
@@ -111,7 +114,7 @@ pub fn serve(app: &ArachneApp) -> Result<()> {
         // The client is gone, so nobody waits for the answers any more.
         let open: Vec<String> = server.client.open.lock().keys().cloned().collect();
         for session in open {
-            server.runtime.cancel(&session);
+            server.runtime.cancel_all(&session);
         }
     });
     tokio.shutdown_timeout(Duration::from_secs(2));
@@ -139,6 +142,19 @@ fn update(session_id: &str, update: Value) {
         "jsonrpc": "2.0",
         "method": "session/update",
         "params": { "sessionId": session_id, "update": update },
+    }));
+}
+
+/// An update from a subagent of `parent`.
+fn update_from_subagent(subagent: &str, parent: &str, update: Value) {
+    send(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": subagent,
+            "update": update,
+            "_meta": { "arachne": { "parentSessionId": parent } },
+        },
     }));
 }
 
@@ -175,21 +191,26 @@ impl Server<'_> {
 
     fn answer(&self, method: &str, params: &Value) -> Result<Value, Failure> {
         match method {
-            "initialize" => Ok(json!({
-                "protocolVersion": 1,
-                "agentInfo": {
-                    "name": "arachne",
-                    "title": "Arachne",
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-                "agentCapabilities": {
-                    "loadSession": true,
-                    "promptCapabilities": { "image": true, "embeddedContext": true },
-                    "mcpCapabilities": { "http": true, "sse": false },
-                    "sessionCapabilities": { "resume": {}, "close": {} },
-                },
-                "authMethods": [],
-            })),
+            "initialize" => {
+                let wants = &params["clientCapabilities"]["_meta"]["arachne"]["subagents"];
+                self.client.shows_subagents.store(wants == &json!(true), Relaxed);
+                Ok(json!({
+                    "protocolVersion": 1,
+                    "agentInfo": {
+                        "name": "arachne",
+                        "title": "Arachne",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                    "agentCapabilities": {
+                        "loadSession": true,
+                        "promptCapabilities": { "image": true, "embeddedContext": true },
+                        "mcpCapabilities": { "http": true, "sse": false },
+                        "sessionCapabilities": { "resume": {}, "close": {} },
+                        "_meta": { "arachne": { "subagents": true } },
+                    },
+                    "authMethods": [],
+                }))
+            }
             "authenticate" => Ok(json!({})),
             "session/new" => {
                 let folder = text_of(params, "cwd")?;
@@ -211,7 +232,7 @@ impl Server<'_> {
             "session/resume" => self.open(text_of(params, "sessionId")?, params),
             "session/close" => {
                 let id = text_of(params, "sessionId")?;
-                self.runtime.cancel(id);
+                self.runtime.cancel_all(id);
                 self.client.open.lock().remove(id);
                 Ok(json!({}))
             }
@@ -241,6 +262,21 @@ impl Server<'_> {
                 }
                 Ok(json!({ "configOptions": self.options(&self.session(id)?) }))
             }
+            "_arachne/subagents/list" => {
+                let id = text_of(params, "sessionId")?;
+                Ok(json!({ "subagents": self.runtime.subagents(id)? }))
+            }
+            "_arachne/subagents/stop" => {
+                let id = text_of(params, "sessionId")?;
+                self.runtime.stop_subagent(id, text_of(params, "subagentId")?)?;
+                Ok(json!({}))
+            }
+            "_arachne/subagents/message" => {
+                let id = text_of(params, "sessionId")?;
+                let subagent = text_of(params, "subagentId")?;
+                self.runtime.message_subagent(id, subagent, text_of(params, "message")?)?;
+                Ok(json!({}))
+            }
             _ => Err(Failure(METHOD_NOT_FOUND, format!("unknown method: {method}"))),
         }
     }
@@ -258,7 +294,7 @@ impl Server<'_> {
         let mode = Mode::Ask;
         self.client.open.lock().insert(
             id.to_string(),
-            Open { mode, servers, is_quick: false, calls: Vec::new() },
+            Open { mode, servers, is_quick: false },
         );
         let modes = [
             (Mode::Plan, "Plan", "Looks, but changes nothing"),
@@ -407,48 +443,52 @@ impl Client {
         let SessionRunEvent::Llm { session_id, event, .. } = event else {
             return;
         };
-        // A helper's own steps are not part of this conversation.
-        if session_id != main {
+        // What a subagent does is not part of this conversation.
+        let is_main = session_id == main;
+        if !is_main && !self.shows_subagents.load(Relaxed) {
             return;
         }
+        let from = session_id.as_str();
+        let update = |content: Value| match is_main {
+            true => update(main, content),
+            false => update_from_subagent(from, main, content),
+        };
         match event {
             LlmEvent::TextDelta { text, .. } => {
-                update(main, chunk("agent_message_chunk", &text));
+                update(chunk("agent_message_chunk", &text));
             }
             LlmEvent::ReasoningDelta { text, .. } => {
-                update(main, chunk("agent_thought_chunk", &text));
+                update(chunk("agent_thought_chunk", &text));
             }
             LlmEvent::ToolCall { id, name, input, .. } => {
                 // Some calls are announced twice: as the model asks, and as it starts.
-                let mut open = self.open.lock();
-                let Some(open) = open.get_mut(main) else { return };
-                if open.calls.iter().all(|call| call.id != id) {
+                let mut calls = self.calls.lock();
+                let calls = calls.entry(session_id.clone()).or_default();
+                if calls.iter().all(|call| call.id != id) {
                     let call = Call { id, name, input };
-                    update(main, tool_call(&call));
-                    open.calls.push(call);
+                    update(tool_call(&call));
+                    calls.push(call);
                 }
             }
             LlmEvent::ToolResult { id, result, .. } => {
-                self.closed(main, &id);
+                self.closed(from, &id);
                 let result = match result {
                     ToolResultValue::Json { value } => value,
                     ToolResultValue::Text { value } => json!({ "text": value }),
                     ToolResultValue::Error { value } => json!({ "error": value }),
                     ToolResultValue::Content { value } => json!(value),
                 };
-                update(main, tool_result(&id, &result));
+                update(tool_result(&id, &result));
             }
             LlmEvent::ToolError { id, message, .. } => {
-                self.closed(main, &id);
-                update(main, tool_result(&id, &json!({ "error": message })));
+                self.closed(from, &id);
+                update(tool_result(&id, &json!({ "error": message })));
             }
             LlmEvent::StepFinish { usage: Some(usage), .. }
             | LlmEvent::Finish { usage: Some(usage), .. }
-                if context > 0 =>
+                if context > 0 && is_main =>
             {
-                update(
-                    main,
-                    json!({
+                update(json!({
                         "sessionUpdate": "usage_update",
                         "used": tokens(&usage),
                         "size": context,
@@ -460,31 +500,30 @@ impl Client {
     }
 
     fn closed(&self, session: &str, call: &str) {
-        if let Some(open) = self.open.lock().get_mut(session) {
-            open.calls.retain(|open| open.id != call);
+        if let Some(calls) = self.calls.lock().get_mut(session) {
+            calls.retain(|open| open.id != call);
         }
     }
 
     /// Calls that a stop or a failure cut off never get a result.
     fn close_calls(&self, session: &str) {
-        let calls = match self.open.lock().get_mut(session) {
-            Some(open) => std::mem::take(&mut open.calls),
-            None => return,
-        };
-        for call in calls {
+        let calls = self.calls.lock().remove(session);
+        for call in calls.unwrap_or_default() {
             update(session, tool_result(&call.id, &json!({ "error": "stopped" })));
         }
     }
 
     fn ask(&self, request: &PermissionRequest) {
         let what = request.patterns.join(", ");
-        let call = self.open.lock().get(&request.session_id).and_then(|open| {
+        // A subagent asks through its parent, whose own calls are other ones.
+        let subagent = request.metadata.as_ref().and_then(|data| data["subagent"].as_str());
+        let asker = subagent.unwrap_or(&request.session_id);
+        let call = self.calls.lock().get(asker).and_then(|calls| {
             let matches = |call: &&Call| {
                 call.name == request.tool
                     && (is_mcp(&call.name) || call.input.to_string().contains(&as_json(&what)))
             };
             let named = |call: &&Call| call.name == request.tool;
-            let calls = &open.calls;
             calls.iter().find(matches).or_else(|| calls.iter().find(named)).cloned()
         });
         // A question that belongs to no call, such as "is this a loop?", gets its own.
@@ -497,6 +536,9 @@ impl Client {
         let mut shown = tool_call(&call);
         if is_question {
             shown["title"] = json!(what);
+        }
+        if subagent.is_some() {
+            shown["title"] = json!(format!("Subagent: {}", shown["title"].as_str().unwrap_or(&what)));
         }
         shown["status"] = json!("pending");
         if let Some(fields) = shown.as_object_mut() {

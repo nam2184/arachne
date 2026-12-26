@@ -260,6 +260,8 @@ pub struct ToolRuntime {
     /// correct directory even when dispatched through the async
     /// path. Empty when unknown.
     pub project_root: PathBuf,
+    /// The runner that calls the tool. Subagents run on a copy of it.
+    pub runner: Option<Arc<crate::llm::SessionRunner>>,
 }
 
 #[derive(Debug, Clone)]
@@ -432,7 +434,7 @@ pub fn run_tool_with_context(call: &ToolCall, context: &ToolContext) -> ToolResu
         "glob" | "search_files" => glob::run_with_context(call, context),
         "grep" => grep::run_with_context(call, context),
         "shell" | "bash" => shell::run_with_context(call, context),
-        "task" => task::run(call),
+        "task" | "tasks" => task::run(call),
         "skill" => skill::run(call),
         "todo" | "todowrite" => todo::run(call),
         "question" => question::run(call),
@@ -450,7 +452,7 @@ pub fn run_tool_with_context(call: &ToolCall, context: &ToolContext) -> ToolResu
 /// Async tool dispatch for tools that need the `ToolRuntime` (sub-sessions,
 /// etc.) or that need to await async I/O (HTTP). Falls back to the
 /// sync path for everything else. The agent runner uses this for
-/// any tool whose name is `task`, `webfetch`, or `websearch`, plus read-only tools carrying
+/// any tool whose name is `task`, `tasks`, `webfetch`, or `websearch`, plus read-only tools carrying
 /// `peer_session_id`.
 pub async fn run_tool_async(call: &ToolCall, runtime: &ToolRuntime) -> ToolResult {
     if let Some(result) = dispatch_peer_tool_if_requested(call, runtime, None).await {
@@ -475,7 +477,7 @@ pub async fn run_tool_async(call: &ToolCall, runtime: &ToolRuntime) -> ToolResul
     }
 
     match call.name.as_str() {
-        "task" => task::run_async(call, runtime.clone()).await,
+        "task" | "tasks" => task::run_async(call, runtime.clone(), None).await,
         // Reverse-engineering tool: delegates to a user-configured
         // Ghidra MCP server. Needs the MCP manager + runtime_config
         // (and the project's `ToolContext` for path resolution).
@@ -553,7 +555,9 @@ pub async fn run_tool_async_sandboxed(
     }
 
     match call.name.as_str() {
-        "task" => task::run_async(call, runtime.clone()).await,
+        "task" | "tasks" => {
+            task::run_async(call, runtime.clone(), Some(&ctx.permissions)).await
+        }
         "webfetch" => webfetch_async_sandboxed(call, ctx).await,
         "websearch" => websearch_async_sandboxed(call, ctx).await,
         _ => run_tool_sandboxed(call, ctx).await,
@@ -639,9 +643,6 @@ fn resolve_peer_tool_target(
         let message = match deny {
             crate::llm::DenyReason::DepthExceeded => {
                 "child sessions cannot target peer sessions (depth cap exceeded)".to_string()
-            }
-            crate::llm::DenyReason::AncestorCycle => {
-                "cannot target an ancestor session (cycle prevented)".to_string()
             }
             crate::llm::DenyReason::SelfTarget => {
                 "peer_session_id must refer to a different connected session; omit it for local work"
@@ -822,13 +823,10 @@ pub async fn run_tool_sandboxed(call: &ToolCall, ctx: &SandboxedContext) -> Tool
         "apply_patch" => apply_patch_sandboxed(call, ctx).await,
         "glob" | "search_files" => glob_sandboxed(call, ctx).await,
         "grep" => grep_sandboxed(call, ctx).await,
-        "shell" | "bash" => shell_sandboxed(call, ctx),
+        "shell" | "bash" => shell_sandboxed(call, ctx).await,
         "webfetch" => webfetch_sandboxed(call, ctx),
         "websearch" => websearch_sandboxed(call, ctx),
-        "task" => failure(
-            "task",
-            "task requires the async runtime; the agent runner routes this tool to `run_tool_async`".to_string(),
-        ),
+        "task" | "tasks" => task::run(call),
         "skill" => skill::run(call),
         "todo" | "todowrite" => todo::run(call),
         "question" => question::run(call),
@@ -867,7 +865,7 @@ fn permission_for_tool(tool: &str) -> &'static str {
         "edit" => "edit",
         "apply_patch" => "apply_patch",
         "shell" | "bash" => "bash",
-        "task" => "task",
+        "task" | "tasks" => "task",
         "skill" => "skill",
         "todo" | "todowrite" => "todo",
         "question" => "question",
@@ -1024,12 +1022,12 @@ async fn grep_sandboxed(call: &ToolCall, ctx: &SandboxedContext) -> ToolResult {
     result
 }
 
-fn shell_sandboxed(call: &ToolCall, ctx: &SandboxedContext) -> ToolResult {
+async fn shell_sandboxed(call: &ToolCall, ctx: &SandboxedContext) -> ToolResult {
     let command = string_arg(call, "command");
     if command.is_empty() {
         return failure("shell", "command is required".to_string());
     }
-    match crate::sandbox::run_shell(&command, &ctx.shell_policy) {
+    match crate::sandbox::run_shell(&command, &ctx.shell_policy).await {
         Ok(out) => {
             let exit = match out.exit {
                 ShellExit::Success => 0,
@@ -1037,11 +1035,15 @@ fn shell_sandboxed(call: &ToolCall, ctx: &SandboxedContext) -> ToolResult {
                 ShellExit::Killed | ShellExit::TimedOut => 137,
                 ShellExit::SpawnFailed => -1,
             };
-            let body = if out.stderr.is_empty() {
+            let mut body = if out.stderr.is_empty() {
                 format!("{}\n[exit={}]", out.stdout, exit)
             } else {
                 format!("{}\n[stderr]\n{}\n[exit={}]", out.stdout, out.stderr, exit)
             };
+            if out.exit == ShellExit::TimedOut {
+                let limit = ctx.shell_policy.timeout.as_secs();
+                body.push_str(&format!("\n[ended after the limit of {limit} seconds]"));
+            }
             if exit == 0 {
                 success("shell", body)
             } else {
@@ -1114,7 +1116,11 @@ async fn websearch_async_sandboxed(call: &ToolCall, ctx: &SandboxedContext) -> T
     if let Err(error) = ctx.network_policy.validate(url.as_str()) {
         return failure("websearch", format!("{error}"));
     }
-    websearch::run_with_async(call, &reqwest::Client::new(), &config).await
+    let client = match ctx.network_policy.ssrf_guard {
+        true => crate::ssrf::provider_client().clone(),
+        false => reqwest::Client::new(),
+    };
+    websearch::run_with_async(call, &client, &config).await
 }
 
 #[cfg(test)]
@@ -1311,7 +1317,7 @@ mod tests {
             .create_group(vec![caller_id.clone(), peer_id.clone()])
             .unwrap();
 
-        let registry = crate::llm::SubagentRegistry::new(db_path);
+        let registry = crate::llm::SubagentRegistry::new();
         let runtime = ToolRuntime {
             caller_session_id: caller_id.clone(),
             session_service: Arc::clone(&session_service),
@@ -1323,6 +1329,7 @@ mod tests {
             runtime_config: crate::config::RuntimeConfig::default(),
             mcp_manager: Arc::new(crate::mcp::McpManager::new()),
             project_root: caller_dir.path().to_path_buf(),
+            runner: None,
         };
         let (permissions, rx) = PermissionService::new("peer-fixture", default_ruleset());
         Box::leak(Box::new(rx));
@@ -1565,7 +1572,7 @@ mod tests {
             .create_group(vec![caller_id.clone(), peer_id.clone()])
             .unwrap();
 
-        let registry = crate::llm::SubagentRegistry::new(db_path);
+        let registry = crate::llm::SubagentRegistry::new();
         let runtime = ToolRuntime {
             caller_session_id: caller_id.clone(),
             session_service: Arc::clone(&session_service),
@@ -1577,6 +1584,7 @@ mod tests {
             runtime_config: crate::config::RuntimeConfig::default(),
             mcp_manager: Arc::new(crate::mcp::McpManager::new()),
             project_root: caller_dir.path().to_path_buf(),
+            runner: None,
         };
         let (permissions, rx) = PermissionService::new("peer-read-test", default_ruleset());
         Box::leak(Box::new(rx));

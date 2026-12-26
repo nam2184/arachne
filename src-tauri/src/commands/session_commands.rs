@@ -1,4 +1,5 @@
-use arachne_agents::{AgentSession, ConversationService, SessionGroup, SessionService};
+use crate::services::agent_service::AgentService;
+use arachne_agents::{is_subagent_id, AgentSession, ConversationService, SessionGroup, SessionService};
 use std::sync::Arc;
 use tauri::State;
 
@@ -20,7 +21,7 @@ pub async fn init_sessions(
     session_service: State<'_, Arc<SessionService>>,
 ) -> Result<SessionInitPayload, String> {
     Ok(SessionInitPayload {
-        sessions: session_service.get_all_sessions()?,
+        sessions: chats(&session_service)?,
         groups: session_service.get_all_groups()?,
     })
 }
@@ -103,7 +104,14 @@ pub async fn get_session(
 pub async fn get_all_sessions(
     session_service: State<'_, Arc<SessionService>>,
 ) -> Result<Vec<AgentSession>, String> {
-    session_service.get_all_sessions()
+    chats(&session_service)
+}
+
+/// The sessions that the user talks to. Subagents are sessions too.
+fn chats(session_service: &SessionService) -> Result<Vec<AgentSession>, String> {
+    let mut sessions = session_service.get_all_sessions()?;
+    sessions.retain(|session| !is_subagent_id(&session.id));
+    Ok(sessions)
 }
 
 #[tauri::command]
@@ -121,7 +129,9 @@ pub async fn update_session_title(
 pub async fn delete_session(
     id: String,
     session_service: State<'_, Arc<SessionService>>,
+    agent_service: State<'_, Arc<AgentService>>,
 ) -> Result<(), String> {
+    agent_service.stop_subagents(&id).await;
     let deleted = session_service.delete_session_tree(&id)?;
     for warning in deleted.cleanup_errors {
         tracing::warn!(error = %warning, "session deleted with incomplete artifact cleanup");

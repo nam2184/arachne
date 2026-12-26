@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::sync::Arc;
 
 use aisdk::core::language_model::{LanguageModelResponseContentType, Step, StopReason};
 use aisdk::core::{
@@ -13,26 +14,11 @@ use super::error_parsing::{format_provider_error, parse_provider_error_body};
 #[cfg(test)]
 use super::tool_registry::build_sdk_tool;
 use super::tool_registry::build_sdk_tool_for_definition;
-use super::{LlmError, LlmProvider, LlmStream, ToolDispatcherFn};
+#[cfg(test)]
+use crate::llm::providers::ToolDispatcherFn;
+use super::{LlmError, LlmProvider, LlmStream};
 use crate::llm::events::{FinishReason, LlmEvent, ToolResultValue};
 use crate::llm::request::{ContentPart, LlmRequest};
-
-/// Harness-side tool dispatcher invoked by the AI SDK for every
-/// tool call the model issues. The dispatcher wraps the runner's
-/// v2 permission service, doom-loop detector, and sandboxed
-/// `run_tool_*` paths so the SDK's native tool-execution loop
-/// sees the same guards the hand-rolled dispatcher had.
-///
-/// The closure receives the AI SDK's `serde_json::Value` input
-/// (already JSON-parsed from the model's tool-call arguments)
-/// and returns the tool result as a `String` (the SDK wraps
-/// `Ok(result)` into `Message::Tool` itself; `Err(message)` is
-/// fed back to the model as a tool error).
-///
-/// Implementations MUST be cheap to clone (we wrap them in an
-/// `Arc`) and must be safe to invoke from any thread the SDK
-/// spawns tool-execution tasks on.
-pub type ToolDispatcher = ToolDispatcherFn;
 
 type SdkModel = OpenAICompatible<DynamicModel>;
 
@@ -45,16 +31,6 @@ pub struct OpenAiCompatibleSdkProvider {
     supported_models: Vec<String>,
     sdk_model_name: String,
     sdk_model: Result<SdkModel, LlmError>,
-    /// Harness-side tool dispatcher wired into every
-    /// `with_tool(...)` registration. Set by the runner just
-    /// before `stream()` is called via `set_tool_dispatcher`,
-    /// because the runner owns the v2 permission service,
-    /// doom-loop detector, and sandboxed `run_tool_*` context
-    /// that the dispatcher closure needs to capture. Wrapped
-    /// in a `Mutex` so the SDK provider can be reused across
-    /// concurrent session runs without re-allocating the
-    /// dispatcher closure.
-    tool_dispatcher: Mutex<Option<Arc<ToolDispatcher>>>,
 }
 
 impl OpenAiCompatibleSdkProvider {
@@ -122,7 +98,6 @@ impl OpenAiCompatibleSdkProvider {
             supported_models,
             sdk_model_name,
             sdk_model,
-            tool_dispatcher: Mutex::new(None),
         }
     }
 
@@ -136,19 +111,6 @@ impl OpenAiCompatibleSdkProvider {
             &self.sdk_model_name,
         );
         self
-    }
-
-    /// Set the harness-side tool dispatcher for the next
-    /// `stream()` call. The runner calls this just before
-    /// dispatching each LLM request so the dispatcher's
-    /// captured state (v2 permission service, doom-loop
-    /// detector, sandbox context) matches the current turn.
-    pub fn set_tool_dispatcher(&self, dispatcher: Arc<ToolDispatcher>) {
-        let mut guard = self
-            .tool_dispatcher
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Some(dispatcher);
     }
 
     pub fn chat_completions_url(&self) -> String {
@@ -205,10 +167,6 @@ impl LlmProvider for OpenAiCompatibleSdkProvider {
         self.api_key.as_deref()
     }
 
-    fn set_tool_dispatcher(&self, dispatcher: Arc<ToolDispatcherFn>) {
-        OpenAiCompatibleSdkProvider::set_tool_dispatcher(self, dispatcher);
-    }
-
     async fn stream(&self, request: LlmRequest) -> Result<LlmStream, LlmError> {
         self.api_key.as_ref().ok_or_else(|| self.auth_error())?;
 
@@ -223,11 +181,6 @@ impl LlmProvider for OpenAiCompatibleSdkProvider {
             has_api_key = self.api_key.as_ref().is_some_and(|api_key| !api_key.is_empty()),
             api_key_source = self.api_key_source,
             tool_count = request.tools.len(),
-            tool_dispatcher_wired = self
-                .tool_dispatcher
-                .lock()
-                .map(|guard| guard.is_some())
-                .unwrap_or(false),
             "aisdk request starting"
         );
         let mut builder = if system.is_empty() {
@@ -257,26 +210,17 @@ impl LlmProvider for OpenAiCompatibleSdkProvider {
             // The AI SDK's native `handle_tool_call` loop runs
             // every tool the model issues through the executor
             // closure we hand it via `with_tool(...)`. The
-            // harness-side dispatcher set via
-            // `set_tool_dispatcher` is what keeps the v2
+            // request's dispatcher is what keeps the v2
             // permission service, doom-loop detector, and
             // sandboxed `run_tool_*` paths on the hot path —
             // i.e. every tool call still gets the harness
             // treatment, the SDK is just doing the wire
             // round-trip on our behalf.
-            let dispatcher = self
-                .tool_dispatcher
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()
-                .ok_or_else(|| {
-                    LlmError::new(
-                        "sdk_no_dispatcher",
-                        "OpenAiCompatibleSdkProvider requires set_tool_dispatcher(...) before stream() when tools are registered",
-                    )
+            let dispatcher = request.tool_dispatcher.clone().ok_or_else(|| {
+                LlmError::new("sdk_no_dispatcher", "a request with tools needs a tool dispatcher")
                     .provider(&self.provider_name)
                     .model(&request.model)
-                })?;
+            })?;
             for tool in &request.tools {
                 // Each tool is registered with its own typed
                 // input struct (`JsonSchema`-derived) and the
@@ -285,7 +229,7 @@ impl LlmProvider for OpenAiCompatibleSdkProvider {
                 // ...).input_schema(...).execute(...)` pattern from
                 // the AISDK docs.
                 builder =
-                    builder.with_tool(build_sdk_tool_for_definition(tool, dispatcher.clone())?);
+                    builder.with_tool(build_sdk_tool_for_definition(tool, dispatcher.0.clone())?);
             }
             // Stop after one tool-call round so the runner drives the
             // next round-trip. The runner already persists `ToolCall`
@@ -931,6 +875,7 @@ mod tests {
             "read",
             "shell",
             "task",
+            "tasks",
             "todo",
             "webfetch",
             "websearch",

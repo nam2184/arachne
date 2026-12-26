@@ -44,6 +44,21 @@ use crate::sessions::conversation::ConversationFile;
 
 const MAX_STEPS: u32 = 25;
 
+/// Enough for real work. An agent that repeats itself is stopped before this.
+const MAX_SUBAGENT_STEPS: u32 = 100;
+
+pub(crate) const TASK_DESCRIPTION: &str = "\
+Start a subagent: another agent that does one task and reports back once. `explore` only reads. \
+`general` may change files and works in its own copy of the project, so several can work at the \
+same time; take over its changes with `tasks`, action `merge`. It knows nothing of this \
+conversation. With `background` you go on at once and its result comes to you by itself: use it \
+for work that does not depend on each other, and do not wait or ask for the result.";
+
+pub(crate) const TASKS_DESCRIPTION: &str = "\
+Your subagents. `list` shows them. `message` tells one something, or sets one to work again that \
+has ended. `stop` ends one. `merge` brings the files that a `general` subagent changed into your \
+folder, once it has ended.";
+
 pub type SessionEventSink = Arc<dyn Fn(SessionRunEvent) + Send + Sync>;
 
 #[derive(Clone, Default)]
@@ -72,10 +87,14 @@ impl SessionCancelToken {
     }
 
     pub async fn cancelled(&self) {
+        let notified = self.inner.notify.notified();
+        tokio::pin!(notified);
+        // Listen first: a stop between the check and the wait would be missed.
+        notified.as_mut().enable();
         if self.is_cancelled() {
             return;
         }
-        self.inner.notify.notified().await;
+        notified.await;
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -108,6 +127,30 @@ impl SessionCancelToken {
     }
 }
 
+/// Runs a tool until it is done or the user stops the run. A stopped tool is
+/// dropped, and with it goes what it was doing: a command and the programs it
+/// started, a question to the user, a call to a tool server.
+async fn until_stopped(
+    cancellation: Option<&SessionCancelToken>,
+    tool: &str,
+    work: impl std::future::Future<Output = crate::ToolResult>,
+) -> crate::ToolResult {
+    let Some(cancellation) = cancellation else {
+        return work.await;
+    };
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => crate::ToolResult {
+            tool: tool.to_string(),
+            success: false,
+            output: String::new(),
+            error: Some("stopped by the user".to_string()),
+            metadata: None,
+        },
+        result = work => result,
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum SessionRunEvent {
@@ -124,6 +167,7 @@ pub enum SessionRunEvent {
     },
 }
 
+#[derive(Clone)]
 pub struct SessionRunner {
     session_service: Arc<SessionService>,
 
@@ -376,18 +420,100 @@ impl SessionRunner {
         self
     }
 
-    /// Return a no-op subagent registry. Used by the runner when
+    /// This runner for a subagent: the same model, settings, tool servers and
+    /// place for events, but its own folder and permissions.
+    pub(crate) fn for_subagent(
+        &self,
+        child: &AgentSession,
+        kind: crate::SubagentKind,
+        cancellation: SessionCancelToken,
+    ) -> Self {
+        let mut runner = self.clone();
+        runner.sandboxed_ctx = self.sandboxed_ctx.as_ref().map(|parent| {
+            let sandbox = crate::sandbox::SandboxPolicy::new(PathBuf::from(&child.directory));
+            let context =
+                SandboxedContext::new(sandbox, parent.permissions.for_subagent(&child.id))
+                    .with_runtime_config(self.runtime_config.clone())
+                    .with_caller_session(child.id.clone(), Arc::clone(&self.session_service));
+            Arc::new(context)
+        });
+        runner.permissions =
+            runner.sandboxed_ctx.as_ref().map(|context| Arc::clone(&context.permissions));
+        runner.doom = Arc::default();
+        // Its branch has what it changed.
+        runner.snapshot_base_dir = None;
+        runner.readonly_tools = false;
+        runner.max_steps = MAX_SUBAGENT_STEPS;
+        runner.with_cancellation(cancellation).with_mode(match kind {
+            crate::SubagentKind::Explore => crate::permission::PermissionMode::Plan,
+            crate::SubagentKind::General => crate::permission::PermissionMode::Build,
+        })
+    }
 
-    /// dispatching async tools that don't need sub-sessions
+    fn tool_runtime(&self, session_id: &str, step: u32, project_root: PathBuf) -> ToolRuntime {
+        ToolRuntime {
+            caller_session_id: session_id.to_string(),
+            session_service: Arc::clone(&self.session_service),
+            conversation_service: Arc::clone(&self.conversation_service),
+            providers: Arc::clone(&self.providers),
+            subagent_registry: self.subagent_registry.clone().unwrap_or_default(),
+            mode: self.mode,
+            turn_id: u64::from(step),
+            runtime_config: self.runtime_config.clone(),
+            mcp_manager: Arc::clone(&self.mcp_manager),
+            project_root,
+            // Only a runner that keeps track of subagents can start them.
+            runner: self.subagent_registry.is_some().then(|| Arc::new(self.clone())),
+        }
+    }
 
-    /// (`webfetch`); the registry is never consulted in that
+    /// Adds what came in for the agent since its last step: the results of its
+    /// subagents or, for a subagent, messages from its parent.
+    fn take_messages(&self, session_id: &str) -> Result<(), SessionError> {
+        let Some(registry) = &self.subagent_registry else {
+            return Ok(());
+        };
+        let work = || {
+            for message in registry.take_messages(session_id) {
+                let user = crate::MessageRole::User;
+                self.conversation_service.append_message(session_id, user, message)?;
+            }
+            for subagent in self.session_service.unreported_subagents(session_id)? {
+                // The id keeps it from coming twice when the process ends
+                // between these two steps.
+                let id = format!("task-result-{}-{}", subagent.id, subagent.run);
+                let report = format!(
+                    "A subagent of yours has ended. This message is automatic, not from the \
+                     user.\n{}",
+                    crate::tools::task::report(&subagent)
+                );
+                self.conversation_service.append_model_message(session_id, &id, report)?;
+                self.session_service.mark_subagent_reported(&subagent)?;
+            }
+            Ok(())
+        };
+        work().map_err(SessionError::Conversation)
+    }
 
-    /// path. Avoids forcing every top-level session to wire up a
-
-    /// real DB-backed registry just so a fetch can be async.
-
-    pub fn subagent_registry_noop(&self) -> Arc<SubagentRegistry> {
-        SubagentRegistry::new_noop()
+    /// After the last step: waits while subagents work in the background.
+    /// True when one has a result, so that the agent goes on with it.
+    async fn waits_for_result(&self, session_id: &str) -> bool {
+        let Some(registry) = &self.subagent_registry else {
+            return false;
+        };
+        let has_result = || {
+            let unreported = self.session_service.unreported_subagents(session_id);
+            unreported.is_ok_and(|subagents| !subagents.is_empty())
+        };
+        let wait = registry.wait_for_children(session_id, has_result);
+        match &self.cancellation {
+            Some(cancellation) => tokio::select! {
+                biased;
+                () = cancellation.cancelled() => false,
+                has_result = wait => has_result,
+            },
+            None => wait.await,
+        }
     }
 
     /// Wire the directory where bounded-but-truncated tool
@@ -538,13 +664,13 @@ impl SessionRunner {
         }
     }
 
-    fn snapshot_baseline(&self, session_id: &str, session: &AgentSession) -> Option<String> {
-        let Some(base_dir) = self.snapshot_base_dir.clone() else {
-            return None;
-        };
-
-        let service = crate::snapshot::SnapshotService::new(base_dir);
-        let baseline = service.track(session);
+    async fn snapshot_baseline(&self, session_id: &str, session: &AgentSession) -> Option<String> {
+        let base_dir = self.snapshot_base_dir.clone()?;
+        let session = session.clone();
+        let baseline = off_the_workers(move || {
+            crate::snapshot::SnapshotService::new(base_dir).track(&session)
+        })
+        .await;
         if baseline.is_none() {
             tracing::debug!(
                 session_id = %session_id,
@@ -615,6 +741,11 @@ impl SessionRunner {
     pub async fn run(&self, session_id: &str) -> Result<RunResult, SessionError> {
         let mut step = 0u32;
         let mut stopped = false;
+        if self.subagent_registry.is_some() {
+            self.session_service
+                .settle_subagents(session_id)
+                .map_err(SessionError::Conversation)?;
+        }
 
         // Auto-compaction can be tried up to this many times per
 
@@ -663,7 +794,8 @@ impl SessionRunner {
                         break;
                     }
 
-                    if !continue_loop {
+                    if !continue_loop && !self.waits_for_result(session_id).await {
+                        stopped = self.is_cancelled();
                         break;
                     }
                 }
@@ -785,8 +917,8 @@ impl SessionRunner {
     /// Returning `true` here means the loop should NOT continue.
 
     fn has_unfulfilled_tool_calls(&self, session_id: &str) -> bool {
-        let messages = match self.conversation_service.get_messages(session_id) {
-            Ok(m) => m,
+        let last_assistant = match self.conversation_service.last_assistant_message(session_id) {
+            Ok(message) => message,
 
             Err(e) => {
                 tracing::warn!("failed to read history for loop guard: {e}");
@@ -794,8 +926,6 @@ impl SessionRunner {
                 return false;
             }
         };
-
-        let last_assistant = messages.iter().rev().find(|m| m.role == "assistant");
 
         let Some(last) = last_assistant else {
             return false;
@@ -874,23 +1004,10 @@ impl SessionRunner {
         let session_id_owned = session_id.to_string();
 
         let sandboxed_ctx = self.sandboxed_ctx.clone();
-
-        let subagent_registry = self.subagent_registry.clone();
-
-        let providers = Arc::clone(&self.providers);
-
-        let session_service = Arc::clone(&self.session_service);
-
-        let conversation_service = Arc::clone(&self.conversation_service);
-
+        let runner = self.clone();
         let doom = Arc::clone(&self.doom);
-
         let spill_dir = self.spill_dir.clone();
-
-        let noop_registry = self.subagent_registry_noop();
-
-        let runtime_config = self.runtime_config.clone();
-        let mcp_manager = Arc::clone(&self.mcp_manager);
+        let cancellation = self.cancellation.clone();
 
         Arc::new(move |tool_name: &str, input: serde_json::Value| {
             // The executor runs synchronously inside the SDK's
@@ -973,7 +1090,8 @@ impl SessionRunner {
                 .and_then(|value| value.as_str())
                 .is_some_and(|value| !value.trim().is_empty());
 
-            let needs_async_runtime = tool_name_owned == "task" || has_peer_session_id;
+            let needs_async_runtime =
+                matches!(tool_name_owned.as_str(), "task" | "tasks") || has_peer_session_id;
 
             let needs_async_dispatch = needs_async_runtime
                 || tool_name_owned == "webfetch"
@@ -990,66 +1108,10 @@ impl SessionRunner {
             );
 
             let result = tokio::task::block_in_place(|| {
-                handle.block_on(async {
-                    if let Some(registry) = &subagent_registry {
-                        let runtime = ToolRuntime {
-                            caller_session_id: session_id_owned.clone(),
-
-                            session_service: Arc::clone(&session_service),
-
-                            conversation_service: Arc::clone(&conversation_service),
-
-                            providers: Arc::clone(&providers),
-
-                            subagent_registry: Arc::clone(registry),
-
-                            mode,
-
-                            turn_id: step as u64,
-
-                            runtime_config: runtime_config.clone(),
-
-                            mcp_manager: Arc::clone(&mcp_manager),
-
-                            project_root: project_root.clone(),
-                        };
-
-                        if needs_async_dispatch {
-                            if let Some(sandboxed) = sandboxed {
-                                run_tool_async_sandboxed(&tool_call, &runtime, sandboxed).await
-                            } else {
-                                run_tool_async(&tool_call, &runtime).await
-                            }
-                        } else if let Some(sandboxed) = sandboxed {
-                            run_tool_sandboxed(&tool_call, sandboxed).await
-                        } else {
-                            run_tool_with_context(&tool_call, &ctx)
-                        }
-                    } else if needs_async_dispatch
-                        && (tool_name_owned == "webfetch" || tool_name_owned == "websearch")
-                    {
-                        let runtime = ToolRuntime {
-                            caller_session_id: session_id_owned.clone(),
-
-                            session_service: Arc::clone(&session_service),
-
-                            conversation_service: Arc::clone(&conversation_service),
-
-                            providers: Arc::clone(&providers),
-
-                            subagent_registry: Arc::clone(&noop_registry),
-
-                            mode,
-
-                            turn_id: step as u64,
-
-                            runtime_config: runtime_config.clone(),
-
-                            mcp_manager: Arc::clone(&mcp_manager),
-
-                            project_root: project_root.clone(),
-                        };
-
+                handle.block_on(until_stopped(cancellation.as_ref(), tool_name, async {
+                    if needs_async_dispatch {
+                        let runtime =
+                            runner.tool_runtime(&session_id_owned, step, project_root.clone());
                         if let Some(sandboxed) = sandboxed {
                             run_tool_async_sandboxed(&tool_call, &runtime, sandboxed).await
                         } else {
@@ -1060,7 +1122,7 @@ impl SessionRunner {
                     } else {
                         run_tool_with_context(&tool_call, &ctx)
                     }
-                })
+                }))
             });
 
             tracing::debug!(
@@ -1166,57 +1228,20 @@ impl SessionRunner {
             .map_err(|e| SessionError::Conversation(e))?
             .ok_or_else(|| SessionError::SessionNotFound(session_id.to_string()))?;
 
-        let snapshot_baseline = self.snapshot_baseline(session_id, &session);
+        let snapshot_baseline = self.snapshot_baseline(session_id, &session).await;
 
-        // Drain completed sub-agent results into the conversation so the
+        self.take_messages(session_id)?;
 
-        // LLM sees them as ordinary context on this turn.
-
-        if let Some(registry) = &self.subagent_registry {
-            let completions = registry.take_completions(session_id);
-
-            for c in completions {
-                let prefix = match c.kind {
-                    crate::llm::subagent_registry::ChildKind::Task => "task_result",
-                };
-
-                let block = format!(
-                    "<{prefix} id=\"{cid}\" state=\"{st}\">\n{text}\n</{prefix}>",
-                    prefix = prefix,
-                    cid = c.child_session_id,
-                    st = if c.success { "completed" } else { "error" },
-                    text = c.text,
-                );
-
-                if let Err(e) = self.conversation_service.append_message(
-                    session_id,
-                    crate::MessageRole::User,
-                    block,
-                ) {
-                    tracing::warn!("failed to append child completion: {e}");
-                }
-            }
-        }
-
-        let history = self
-            .conversation_service
-            .get_messages(session_id)
-            .map_err(|e| SessionError::Conversation(e))?;
-
-        // Read the conversation file directly so we can also surface
-
-        // the persisted compaction summary (if any) as a synthetic
-
-        // system message. `get_messages` returns only the messages
-
-        // array; summary lives at the top level of the file.
+        // The summary of a compaction, if any, goes in front of the messages below.
 
         let conversation: ConversationFile = self
             .conversation_service
             .read_ai_conversation(session_id)
             .map_err(SessionError::Conversation)?;
 
-        let mut messages = history_to_llm_messages(&history);
+        let history = conversation.messages.as_slice();
+
+        let mut messages = history_to_llm_messages(history);
 
         // Inject the prior compaction summary (if any) as a
 
@@ -1402,13 +1427,21 @@ impl SessionRunner {
 
         // provider is about to receive.
 
-        let tools = tools_for_model_with_runtime(
+        let mut tools = tools_for_model_with_runtime(
             &session.model,
             self.readonly_tools,
             &self.runtime_config,
             &self.mcp_manager,
         )
         .await;
+
+        let may_start_subagents = self.subagent_registry.is_some()
+            && !self.readonly_tools
+            && !crate::is_subagent_id(session_id);
+        if may_start_subagents {
+            tools.extend(subagent_tool_definitions());
+            sort_tools_by_name(&mut tools);
+        }
 
         let precheck_request = LlmRequest::new(&session.model, &session.provider)
             .with_system(system_prompt.clone())
@@ -1588,7 +1621,7 @@ impl SessionRunner {
             dispatcher_project_root,
         );
 
-        provider.set_tool_dispatcher(dispatcher);
+        request.tool_dispatcher = Some(crate::llm::providers::ToolDispatcher(dispatcher));
 
         if self.is_cancelled() {
             tracing::info!(
@@ -2153,7 +2186,7 @@ impl SessionRunner {
                     &session,
                     snapshot_baseline.as_deref(),
                     step,
-                );
+                ).await;
             }
         }
 
@@ -2459,7 +2492,8 @@ impl SessionRunner {
                     .and_then(|value| value.as_str())
                     .is_some_and(|value| !value.trim().is_empty());
 
-                let needs_async_runtime = name == "task" || has_peer_session_id;
+                let needs_async_runtime =
+                    matches!(name.as_str(), "task" | "tasks") || has_peer_session_id;
 
                 let needs_async_dispatch = needs_async_runtime
                     || name == "webfetch"
@@ -2468,141 +2502,29 @@ impl SessionRunner {
 
                 let sandboxed = self.sandboxed_ctx.as_deref();
 
-                let result = if let Some(registry) = &self.subagent_registry {
-                    let runtime = ToolRuntime {
-                        caller_session_id: session_id.to_string(),
-
-                        session_service: Arc::clone(&self.session_service),
-
-                        conversation_service: Arc::clone(&self.conversation_service),
-
-                        providers: Arc::clone(&self.providers),
-
-                        subagent_registry: Arc::clone(registry),
-
-                        mode: self.mode,
-
-                        turn_id: step as u64,
-
-                        runtime_config: self.runtime_config.clone(),
-
-                        mcp_manager: Arc::clone(&self.mcp_manager),
-
-                        project_root: project_root.clone(),
-                    };
-
+                tracing::debug!(
+                    session_id = %session_id,
+                    step = step,
+                    tool = %name,
+                    project_root = %project_root.display(),
+                    needs_async_dispatch,
+                    "dispatching tool"
+                );
+                let dispatch = async {
                     if needs_async_dispatch {
-                        tracing::debug!(
-
-                            session_id = %session_id,
-
-                            step = step,
-
-                            tool = %name,
-
-                            project_root = %project_root.display(),
-
-                            "dispatching via async path (subagent registry present)"
-
-                        );
-
+                        let runtime = self.tool_runtime(session_id, step, project_root.clone());
                         if let Some(sandboxed) = sandboxed {
                             run_tool_async_sandboxed(&tool_call, &runtime, sandboxed).await
                         } else {
                             run_tool_async(&tool_call, &runtime).await
                         }
-                    } else {
-                        tracing::debug!(
-
-                            session_id = %session_id,
-
-                            step = step,
-
-                            tool = %name,
-
-                            project_root = %project_root.display(),
-
-                            "dispatching via sync path (subagent registry present, tool doesn't need it)"
-
-                        );
-
-                        if let Some(sandboxed) = sandboxed {
-                            run_tool_sandboxed(&tool_call, sandboxed).await
-                        } else {
-                            run_tool_with_context(&tool_call, &ctx)
-                        }
-                    }
-                } else if needs_async_dispatch
-                    && (name == "webfetch"
-                        || name == "websearch"
-                        || crate::mcp::is_mcp_tool_name(&name))
-                {
-                    tracing::debug!(
-
-                        session_id = %session_id,
-
-                        step = step,
-
-                        tool = %name,
-
-                        project_root = %project_root.display(),
-
-                        "dispatching via async path (no subagent registry; tool needs async I/O)"
-
-                    );
-
-                    // For the no-registry case the async network tools do not
-
-                    // need a runtime themselves. Build a minimal `ToolRuntime`
-
-                    // whose `subagent_registry` is never consulted.
-
-                    let runtime = ToolRuntime {
-                        caller_session_id: session_id.to_string(),
-
-                        session_service: Arc::clone(&self.session_service),
-
-                        conversation_service: Arc::clone(&self.conversation_service),
-
-                        providers: Arc::clone(&self.providers),
-                        subagent_registry: self.subagent_registry_noop(),
-                        mode: self.mode,
-
-                        turn_id: step as u64,
-
-                        runtime_config: self.runtime_config.clone(),
-
-                        mcp_manager: Arc::clone(&self.mcp_manager),
-
-                        project_root: project_root.clone(),
-                    };
-
-                    if let Some(sandboxed) = sandboxed {
-                        run_tool_async_sandboxed(&tool_call, &runtime, sandboxed).await
-                    } else {
-                        run_tool_async(&tool_call, &runtime).await
-                    }
-                } else {
-                    tracing::debug!(
-
-                        session_id = %session_id,
-
-                        step = step,
-
-                        tool = %name,
-
-                        project_root = %project_root.display(),
-
-                        "dispatching via sync path"
-
-                    );
-
-                    if let Some(sandboxed) = sandboxed {
+                    } else if let Some(sandboxed) = sandboxed {
                         run_tool_sandboxed(&tool_call, sandboxed).await
                     } else {
                         run_tool_with_context(&tool_call, &ctx)
                     }
                 };
+                let result = until_stopped(self.cancellation.as_ref(), &name, dispatch).await;
 
                 let result_metadata = result.metadata.clone();
 
@@ -2757,7 +2679,7 @@ impl SessionRunner {
                     &session,
                     snapshot_baseline.as_deref(),
                     step,
-                );
+                ).await;
 
                 if self.is_cancelled() {
                     tracing::info!(
@@ -2871,7 +2793,7 @@ impl SessionRunner {
             &session,
             snapshot_baseline.as_deref(),
             step,
-        );
+        ).await;
 
         // Continue after any tool call or tool-parse error so the next
 
@@ -2886,7 +2808,7 @@ impl SessionRunner {
     /// cumulative diff against the pre-turn baseline, and persist it. Failures
     /// are logged and otherwise ignored: a broken snapshot must not abort the
     /// agent run.
-    fn record_turn_snapshot(
+    async fn record_turn_snapshot(
         &self,
         session_id: &str,
         message_id: &str,
@@ -2898,15 +2820,19 @@ impl SessionRunner {
             return;
         };
 
-        let service = crate::snapshot::SnapshotService::new(base_dir);
-        let new_hash = service.track(session);
-        let Some(new_hash) = new_hash else {
+        let (session, baseline) = (session.clone(), baseline_hash.map(str::to_string));
+        let recorded = off_the_workers(move || {
+            let service = crate::snapshot::SnapshotService::new(base_dir);
+            let new_hash = service.track(&session)?;
+            let diff = match baseline {
+                Some(prev) => service.diff_full(&session, &prev, &new_hash),
+                None => Vec::new(),
+            };
+            Some((new_hash, diff))
+        })
+        .await;
+        let Some((new_hash, diff)) = recorded else {
             return;
-        };
-
-        let diff = match baseline_hash {
-            Some(prev) => service.diff_full(session, prev, &new_hash),
-            None => Vec::new(),
         };
         let emitted_diff = diff.clone();
 
@@ -2927,6 +2853,14 @@ impl SessionRunner {
 
         self.emit_session_diff(session_id, step, message_id, &emitted_diff);
     }
+}
+
+/// Git can take seconds in a large folder. Meanwhile the threads that serve
+/// every other session stay free.
+async fn off_the_workers<T: Send + 'static>(
+    work: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    tokio::task::spawn_blocking(work).await.ok().flatten()
 }
 
 fn history_to_llm_messages(history: &[ConversationMessage]) -> Vec<LlmMessage> {
@@ -3376,6 +3310,49 @@ fn default_tool_definitions() -> Vec<crate::llm::events::ToolDefinition> {
     sort_tools_by_name(&mut tools);
 
     tools
+}
+
+fn subagent_tool_definitions() -> [crate::llm::events::ToolDefinition; 2] {
+    [
+        crate::llm::events::ToolDefinition::new(
+            "task",
+            TASK_DESCRIPTION,
+            object_schema(
+                serde_json::json!({
+                    "subagent_type": {
+                        "type": "string",
+                        "enum": ["explore", "general"],
+                        "description": "explore only reads; general may change files, in its own copy"
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "What it does, in three to six words"
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "The task, with everything the subagent has to know"
+                    },
+                    "background": {
+                        "type": "boolean",
+                        "description": "Go on at once and get the result later"
+                    }
+                }),
+                &["subagent_type", "description", "prompt"],
+            ),
+        ),
+        crate::llm::events::ToolDefinition::new(
+            "tasks",
+            TASKS_DESCRIPTION,
+            object_schema(
+                serde_json::json!({
+                    "action": { "type": "string", "enum": ["list", "message", "stop", "merge"] },
+                    "id": { "type": "string", "description": "The subagent. Not for list" },
+                    "message": { "type": "string", "description": "For message: what to tell it" }
+                }),
+                &["action"],
+            ),
+        ),
+    ]
 }
 
 /// Read-only tool subset used by Plan mode. Excludes `write`, `edit`,

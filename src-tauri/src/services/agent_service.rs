@@ -68,6 +68,7 @@ struct ActiveRunGuard {
     session_id: String,
     run_id: u64,
     active_runs: Arc<Mutex<HashMap<String, ActiveRun>>>,
+    subagent_registry: Arc<SubagentRegistry>,
 }
 
 impl Drop for ActiveRunGuard {
@@ -79,6 +80,9 @@ impl Drop for ActiveRunGuard {
         {
             active_runs.remove(&self.session_id);
         }
+        drop(active_runs);
+        // The next message may wait for this.
+        self.subagent_registry.wake();
     }
 }
 
@@ -133,10 +137,15 @@ impl AgentService {
         })
     }
 
-    fn begin_active_run(
+    async fn begin_active_run(
         &self,
         session_id: &str,
     ) -> Result<(SessionCancelToken, ActiveRunGuard), String> {
+        // An agent that has answered and waits for its subagents makes room.
+        if self.subagent_registry.release(session_id) {
+            let is_free = || !self.active_runs.lock().contains_key(session_id);
+            self.subagent_registry.until_free(is_free).await;
+        }
         let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
         let cancellation = SessionCancelToken::new();
         let mut active_runs = self.active_runs.lock();
@@ -156,22 +165,46 @@ impl AgentService {
                 session_id: session_id.to_string(),
                 run_id,
                 active_runs: Arc::clone(&self.active_runs),
+                subagent_registry: Arc::clone(&self.subagent_registry),
             },
         ))
     }
 
+    /// Stops an answer. Subagents in the background go on, unless they are all
+    /// that still runs.
     pub fn send_cancel(&self, session_id: &str) -> bool {
+        let is_waiting = self.subagent_registry.is_waiting(session_id);
         let cancellation = self
             .active_runs
             .lock()
             .get(session_id)
             .map(|active| active.cancellation.clone());
         if let Some(cancellation) = cancellation {
+            if is_waiting {
+                self.subagent_registry.cancel_children(session_id);
+            }
             cancellation.cancel();
+            // The run no longer waits for these, so the window must not show them.
+            if let Some(permissions) = self.permission_map.get(session_id) {
+                permissions.reject_pending();
+            }
             true
         } else {
-            self.subagent_registry.cancel_session(session_id)
+            self.subagent_registry.cancel_children(session_id) > 0
         }
+    }
+
+    /// Stops the subagents of a session and its chats, before it is deleted.
+    pub async fn stop_subagents(&self, session_id: &str) {
+        let mut parents = vec![session_id.to_string()];
+        let chats = self.session_service.session_chats(session_id).unwrap_or_default();
+        parents.extend(chats.into_iter().map(|chat| chat.id));
+        for parent in &parents {
+            self.subagent_registry.cancel_children(parent);
+        }
+        let none = || parents.iter().all(|id| self.subagent_registry.live_children(id).is_empty());
+        let ended = self.subagent_registry.until_free(none);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), ended).await;
     }
 
     pub fn sse_proxy(&self) -> Arc<SseProxyManager> {
@@ -364,7 +397,7 @@ impl AgentService {
             .session_service
             .get_session(session_id)?
             .ok_or_else(|| "Session not found".to_string())?;
-        let (cancellation, _active_run) = self.begin_active_run(session_id)?;
+        let (cancellation, _active_run) = self.begin_active_run(session_id).await?;
         let _session_run = self.session_service.acquire_run(session_id)?;
 
         emit_agent_event(
@@ -448,12 +481,10 @@ impl AgentService {
             return Ok(String::new());
         }
 
-        let messages = self.conversation_service.get_messages(session_id)?;
-        let response = messages
-            .iter()
-            .rev()
-            .find(|m| m.role == "assistant")
-            .map(|m| m.content.clone())
+        let response = self
+            .conversation_service
+            .last_assistant_message(session_id)?
+            .map(|message| message.content)
             .unwrap_or_default();
 
         emit_agent_event(

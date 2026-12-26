@@ -84,6 +84,8 @@ struct StdioClient {
     stdin: ChildStdin,
     stdout: tokio::io::BufReader<ChildStdout>,
     next_id: u64,
+    /// A call was sent and its answer has not been read yet.
+    is_busy: bool,
 }
 
 type StdioClientHandle = Arc<Mutex<StdioClient>>;
@@ -289,7 +291,16 @@ impl McpManager {
         let client = self.stdio_client_for(cache_key, server).await?;
         let result = {
             let mut client = client.lock().await;
-            client.request(method, params, questions).await
+            if client.is_busy {
+                // The user stopped a call before its answer came, so what the
+                // server sends next may be the rest of that. Start it again.
+                *client = StdioClient::start(server).await?;
+                client.initialize().await?;
+            }
+            client.is_busy = true;
+            let result = client.request(method, params, questions).await;
+            client.is_busy = false;
+            result
         };
 
         match result {
@@ -392,6 +403,7 @@ impl StdioClient {
             stdin,
             stdout,
             next_id: 1,
+            is_busy: false,
         })
     }
 

@@ -4,7 +4,7 @@ use rusqlite::{params, Connection};
 use crate::database::connection::Database;
 use crate::{
     AgentSession, Message, MessageRole, Project, ProviderAuthFieldType, ProviderAuthState,
-    ProviderConfig, ProviderOAuthProfile, ProviderProtocol, SessionGroup,
+    ProviderConfig, ProviderOAuthProfile, ProviderProtocol, SessionGroup, Subagent, SubagentState,
 };
 
 pub struct ProjectRepository;
@@ -504,6 +504,136 @@ fn insert_session(connection: &Connection, session: &AgentSession) -> Result<(),
         )
         .map(|_| ())
         .map_err(|error| error.to_string())
+}
+
+pub struct SubagentRepository;
+
+impl SubagentRepository {
+    pub fn insert(db: &Database, session: &AgentSession, subagent: &Subagent) -> Result<(), String> {
+        let transaction = db.connection().unchecked_transaction().map_err(|e| e.to_string())?;
+        insert_session(&transaction, session)?;
+        transaction
+            .execute(
+                "INSERT INTO subagents (session_id, parent_id, description, kind, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    subagent.id,
+                    subagent.parent_id,
+                    subagent.description,
+                    word(subagent.kind),
+                    word(subagent.state)
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        transaction.commit().map_err(|e| e.to_string())
+    }
+
+    /// The subagents of a session, oldest first.
+    pub fn of_parent(db: &Database, parent_id: &str) -> Result<Vec<Subagent>, String> {
+        Self::select(db, "parent_id = ?1", parent_id)
+    }
+
+    /// Those that ended and whose result the parent has not seen.
+    pub fn unreported(db: &Database, parent_id: &str) -> Result<Vec<Subagent>, String> {
+        let condition =
+            "parent_id = ?1 AND is_reported = 0 AND state NOT IN ('queued', 'running')";
+        Self::select(db, condition, parent_id)
+    }
+
+    pub fn find(db: &Database, id: &str) -> Result<Option<Subagent>, String> {
+        Ok(Self::select(db, "session_id = ?1", id)?.pop())
+    }
+
+    fn select(db: &Database, condition: &str, id: &str) -> Result<Vec<Subagent>, String> {
+        let sql = format!(
+            "SELECT session_id, parent_id, description, kind, state, result, run
+             FROM subagents WHERE {condition} ORDER BY rowid"
+        );
+        let mut statement = db.connection().prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map([id], |row| {
+                Ok(Subagent {
+                    id: row.get(0)?,
+                    parent_id: row.get(1)?,
+                    description: row.get(2)?,
+                    kind: from_word(row, 3)?,
+                    state: from_word(row, 4)?,
+                    result: row.get(5)?,
+                    run: row.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Sets a subagent to work again.
+    pub fn begin_run(db: &Database, id: &str) -> Result<(), String> {
+        db.connection()
+            .execute(
+                "UPDATE subagents
+                 SET state = 'queued', result = '', is_reported = 0, run = run + 1
+                 WHERE session_id = ?1",
+                [id],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn set_running(db: &Database, id: &str) -> Result<(), String> {
+        db.connection()
+            .execute("UPDATE subagents SET state = 'running' WHERE session_id = ?1", [id])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn finish(
+        db: &Database,
+        id: &str,
+        state: SubagentState,
+        result: &str,
+        is_reported: bool,
+    ) -> Result<(), String> {
+        db.connection()
+            .execute(
+                "UPDATE subagents SET state = ?2, result = ?3, is_reported = ?4
+                 WHERE session_id = ?1",
+                params![id, word(state), result, is_reported],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn mark_reported(db: &Database, id: &str, run: i64) -> Result<(), String> {
+        db.connection()
+            .execute(
+                "UPDATE subagents SET is_reported = 1 WHERE session_id = ?1 AND run = ?2",
+                params![id, run],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// The name of an enum's value, as in JSON.
+fn word(value: impl serde::Serialize) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(word)) => word,
+        _ => String::new(),
+    }
+}
+
+fn from_word<T: serde::de::DeserializeOwned>(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<T> {
+    let word: String = row.get(column)?;
+    serde_json::from_value(word.into()).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
 }
 
 pub struct SessionGroupRepository;

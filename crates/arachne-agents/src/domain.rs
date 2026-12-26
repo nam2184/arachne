@@ -152,10 +152,8 @@ impl AgentSession {
     }
 
     /// Construct a child session. Children inherit the parent's project, but
-    /// get a fresh id and a `parent_session_id` link. The directory can be
-    /// either the same as the parent (for subagent calls into the parent's own
-    /// codebase) or a different one (for subagent worktrees, though we don't
-    /// enforce worktrees today).
+    /// get a fresh id and a `parent_session_id` link. The directory is the
+    /// parent's own or a worktree.
     pub fn child_of(
         parent: &AgentSession,
         directory: String,
@@ -178,6 +176,59 @@ impl AgentSession {
             last_edited_at: Some(now),
         }
     }
+}
+
+/// Subagents are sessions too. Their ids start like this, so that a list of
+/// chats can leave them out.
+pub const SUBAGENT_PREFIX: &str = "task-";
+
+pub fn is_subagent_id(session_id: &str) -> bool {
+    session_id.starts_with(SUBAGENT_PREFIX)
+}
+
+/// Whether a subagent may change files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubagentKind {
+    /// Looks and reports. It works in its parent's folder.
+    Explore,
+    /// May change files, in a worktree of its own.
+    General,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubagentState {
+    /// Waits until fewer others run.
+    Queued,
+    Running,
+    Finished,
+    Failed,
+    /// Ended by the user or by the agent that started it.
+    Stopped,
+    /// Its process ended while it ran.
+    Interrupted,
+}
+
+impl SubagentState {
+    pub fn is_over(self) -> bool {
+        !matches!(self, Self::Queued | Self::Running)
+    }
+}
+
+/// An agent that another agent started. Its conversation and folder are those
+/// of the session with the same id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Subagent {
+    pub id: String,
+    pub parent_id: String,
+    pub description: String,
+    pub kind: SubagentKind,
+    pub state: SubagentState,
+    /// What it reported at its last end.
+    pub result: String,
+    /// Counts how often it was set to work.
+    pub run: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -37,6 +37,7 @@ use serde::Deserialize;
 use crate::llm::events::ToolDefinition;
 use crate::llm::providers::ToolDispatcherFn;
 use crate::llm::request::LlmError;
+use crate::llm::session::{TASKS_DESCRIPTION, TASK_DESCRIPTION};
 
 // ---------------------------------------------------------------------------
 // Input structs
@@ -160,14 +161,30 @@ pub struct WebSearchInput {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(description = "Spawn a sub-agent session")]
+#[schemars(description = "Start a subagent")]
 pub struct TaskInput {
-    /// Sub-agent kind: explore, build, plan, etc.
+    /// explore (only reads) or general (may change files, in its own copy).
     pub subagent_type: String,
-    /// Short description of what the sub-agent should do.
+    /// What it does, in three to six words.
     pub description: String,
-    /// Detailed prompt for the sub-agent.
+    /// The task, with everything the subagent has to know.
     pub prompt: String,
+    /// Go on at once and get the result later.
+    #[serde(default)]
+    pub background: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(description = "Manage your subagents")]
+pub struct TasksInput {
+    /// list, message, stop or merge.
+    pub action: String,
+    /// The subagent. Not for list.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// For message: what to tell it.
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -276,8 +293,15 @@ pub fn build_sdk_tool(name: &str, dispatcher: Arc<ToolDispatcherFn>) -> Result<T
             .map_err(|error| LlmError::new("sdk_tool", &error.to_string()))?,
         "task" => Tool::builder()
             .name("task")
-            .description("Spawn a sub-agent session.")
+            .description(TASK_DESCRIPTION)
             .input_schema(schemars::schema_for!(TaskInput))
+            .execute(executor)
+            .build()
+            .map_err(|error| LlmError::new("sdk_tool", &error.to_string()))?,
+        "tasks" => Tool::builder()
+            .name("tasks")
+            .description(TASKS_DESCRIPTION)
+            .input_schema(schemars::schema_for!(TasksInput))
             .execute(executor)
             .build()
             .map_err(|error| LlmError::new("sdk_tool", &error.to_string()))?,

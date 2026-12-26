@@ -84,12 +84,14 @@ The providers and models come from [models.dev](https://models.dev), and a local
 
 Tools are the agent's hands. Arachne ships with a curated set of built-ins and supports MCP servers as the plugin path.
 
-**Built-in tools.** `read`, `grep`, `glob`, `edit`, `apply_patch`, `write`, `shell`, `task`, `skill`, `todo`, `question`, `webfetch`, `websearch`, `lsp`, `plan`. Each one:
+**Built-in tools.** `read`, `grep`, `glob`, `edit`, `apply_patch`, `write`, `shell`, `task`, `skill`, `todo`, `question`, `webfetch`, `websearch`, `lsp`, `plan`, `tasks`. Each one:
 
 - Declares its arguments as a JSON Schema the model sees verbatim — type, enum, min/max bounds, description.
 - Validates against the schema at call time and rejects calls with missing required fields or out-of-range values.
 - Returns `ToolResult { success, output, error?, metadata? }`. `metadata` is structured data (parsed JSON from the underlying tool) so callers can drive downstream tools from a previous result without re-parsing text.
 - Is sandboxed by `PermissionMode` (`plan` = read-only, `build` = full).
+
+**Subagents: the `task` and `tasks` tools.** The agent can hand work to other agents and go on while they work. Those that change files work in their own copy of the project (a git worktree), so several can run at the same time without getting in each other's way. Their changes come into your folder when the agent merges them, after the usual permission. In `arachne chat`, `/tasks` lists them.
 
 **Static analysis: the `lsp` tool.** LSP-style code intelligence without a real language server. Powered by `tree-sitter-language-pack` (306 grammars, dynamic-loaded shared libraries). Actions: `document` (full s-expr or JSON tree), `symbols`, `diagnostics`, `workspace` (bounded project overview). Diagnostics are parse-level syntax signals, not compiler or real LSP diagnostics — use it for cheap pre-checks before reaching for a heavier tool.
 
@@ -135,6 +137,8 @@ RUST_LOG=arachne=debug,tauri=info npm run tauri:dev
 - `crates/arachne-agents/` - Rust agent runtime, sessions, tools, providers, routing, and persistence.
 - `crates/arachne-cli/` - Terminal interface for sessions and projects.
 - `src-tauri/icons/` - App icons and logo assets.
+
+[AGENTS.md](AGENTS.md) explains how the parts work together and what to know before changing them.
 
 ## Useful Commands
 

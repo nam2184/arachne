@@ -15,4 +15,4 @@ pub use session::{
     ProviderRegistry, RunResult, SessionCancelToken, SessionError, SessionEventSink,
     SessionRunEvent, SessionRunner,
 };
-pub use subagent_registry::{ChildCompletion, ChildKind, DenyReason, SubagentRegistry, MAX_DEPTH};
+pub use subagent_registry::{DenyReason, SubagentRegistry};

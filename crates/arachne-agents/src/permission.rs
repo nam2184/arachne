@@ -193,7 +193,7 @@ pub fn action_for_tool(tool: &str) -> PermissionAction {
         "ghidra" => PermissionAction::Context,
         "write" | "write_file" | "edit" | "apply_patch" => PermissionAction::Edit,
         "shell" | "bash" => PermissionAction::Execute,
-        "task" | "skill" | "todo" | "todowrite" => PermissionAction::Session,
+        "task" | "tasks" | "skill" | "todo" | "todowrite" => PermissionAction::Session,
         "webfetch" | "websearch" => PermissionAction::Network,
         "question" => PermissionAction::UserPrompt,
         "external_directory" => PermissionAction::ExternalDirectory,

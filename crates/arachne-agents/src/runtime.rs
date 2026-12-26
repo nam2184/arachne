@@ -10,6 +10,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use crate::llm::providers::{provider_for_config, quick_provider_for_config};
+use crate::llm::subagent_registry::Posted;
 use crate::llm::SubagentRegistry;
 use crate::permission_v2::{
     ruleset_from_runtime_config, PermissionRequest, PermissionRule, PermissionService, RequestId,
@@ -20,7 +21,7 @@ use crate::tools::SandboxedContext;
 use crate::{
     CompactionConfig, CompactionService, ConversationService, McpServerConfig, MessageRole,
     ModelRegistry, PermissionMode, ProviderRegistry, ProviderService, RuntimeConfig,
-    SessionCancelToken, SessionError, SessionEventSink, SessionRunner, SessionService,
+    SessionCancelToken, SessionError, SessionEventSink, SessionRunner, SessionService, Subagent,
 };
 
 /// A drawing or a large change takes many more steps than a chat. The runner
@@ -80,8 +81,8 @@ impl AgentRuntime {
             snapshots: data_dir.join("snapshots"),
             sessions,
             conversations,
-            providers: ProviderService::new(database.clone()),
-            subagents: SubagentRegistry::new(database),
+            providers: ProviderService::new(database),
+            subagents: SubagentRegistry::new(),
             permissions: Mutex::default(),
             active: Mutex::default(),
             ask,
@@ -99,6 +100,10 @@ impl AgentRuntime {
             .get_session(id)?
             .ok_or_else(|| format!("session not found: {id}"))?;
         let cancellation = SessionCancelToken::new();
+        // An agent that has answered and waits for its subagents makes room.
+        if self.subagents.release(id) {
+            self.subagents.until_free(|| !self.active.lock().contains_key(id)).await;
+        }
         {
             let mut active = self.active.lock();
             if active.contains_key(id) {
@@ -172,21 +177,58 @@ impl AgentRuntime {
         }
     }
 
-    /// Stops a running answer. Questions to the user count as refused.
+    /// Stops a running answer. Questions to the user count as refused. Its
+    /// subagents in the background go on, unless they are all that still runs.
     pub fn cancel(&self, session_id: &str) -> bool {
+        let is_waiting = self.subagents.is_waiting(session_id);
         let cancellation = self.active.lock().get(session_id).cloned();
+        if is_waiting || cancellation.is_none() {
+            self.subagents.cancel_children(session_id);
+        }
         let Some(cancellation) = cancellation else {
             return false;
         };
         cancellation.cancel();
-        self.subagents.cancel_session(session_id);
         let permissions = self.permissions.lock().get(session_id).cloned();
         if let Some(permissions) = permissions {
-            for request in permissions.list_pending() {
-                let _ = permissions.reply(&request.id, UserReply::Reject);
-            }
+            permissions.reject_pending();
         }
         true
+    }
+
+    /// Stops a session with everything it started.
+    pub fn cancel_all(&self, session_id: &str) {
+        self.subagents.cancel_children(session_id);
+        self.cancel(session_id);
+    }
+
+    /// The subagents that a session started, oldest first.
+    pub fn subagents(&self, session_id: &str) -> Result<Vec<Subagent>, String> {
+        self.sessions.settle_subagents(session_id)?;
+        self.sessions.subagents(session_id)
+    }
+
+    pub fn stop_subagent(&self, session_id: &str, id: &str) -> Result<(), String> {
+        self.live_subagent(session_id, id)?;
+        self.subagents.cancel(id);
+        Ok(())
+    }
+
+    /// Tells a subagent something while it works. One that has ended is set to
+    /// work again by the agent that started it.
+    pub fn message_subagent(&self, session_id: &str, id: &str, text: &str) -> Result<(), String> {
+        self.live_subagent(session_id, id)?;
+        match self.subagents.post(id, text) {
+            Posted::Queued => Ok(()),
+            Posted::Closing | Posted::NotRunning => Err(format!("{id} has ended")),
+        }
+    }
+
+    fn live_subagent(&self, session_id: &str, id: &str) -> Result<(), String> {
+        match self.subagents.live_children(session_id).iter().any(|child| child == id) {
+            true => Ok(()),
+            false => Err(format!("no subagent of this session runs as {id}")),
+        }
     }
 
     pub fn reply(&self, session_id: &str, request: &RequestId, reply: UserReply) {
@@ -199,8 +241,7 @@ impl AgentRuntime {
 
     /// What the agent said last, without its tool calls.
     fn last_answer(&self, session_id: &str) -> Result<String, String> {
-        let messages = self.conversations.get_messages(session_id)?;
-        let last = messages.iter().rev().find(|m| m.role == "assistant");
+        let last = self.conversations.last_assistant_message(session_id)?;
         Ok(last.map(|m| visible_text(&m.content)).unwrap_or_default())
     }
 
@@ -277,6 +318,8 @@ struct Active<'a> {
 impl Drop for Active<'_> {
     fn drop(&mut self) {
         self.runtime.active.lock().remove(self.id);
+        // The next message may wait for this.
+        self.runtime.subagents.wake();
     }
 }
 

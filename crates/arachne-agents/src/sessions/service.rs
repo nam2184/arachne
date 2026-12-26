@@ -1,9 +1,14 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::database::{Database, ProjectRepository, SessionGroupRepository, SessionRepository};
+use crate::database::{
+    Database, ProjectRepository, SessionGroupRepository, SessionRepository, SubagentRepository,
+};
 use crate::sandbox::path::strip_verbatim_prefix;
-use crate::{AgentSession, ConversationService, SessionGroup, SnapshotService, WorktreeService};
+use crate::{
+    is_subagent_id, AgentSession, ConversationService, SessionGroup, SnapshotService, Subagent,
+    SubagentKind, SubagentState, WorktreeService, SUBAGENT_PREFIX,
+};
 
 #[derive(Debug)]
 pub struct CreatedSessionChat {
@@ -194,10 +199,143 @@ impl SessionService {
     }
 
     pub fn root_session_id(&self, session_id: &str) -> Result<String, String> {
-        let session = self
+        let mut session = self
             .get_session(session_id)?
             .ok_or_else(|| format!("session not found: {session_id}"))?;
+        if is_subagent_id(session_id) {
+            // Its parent may be a chat below a root.
+            if let Some(parent) = &session.parent_session_id {
+                session = self
+                    .get_session(parent)?
+                    .ok_or_else(|| format!("session not found: {parent}"))?;
+            }
+        }
         Ok(session.parent_session_id.unwrap_or(session.id))
+    }
+
+    /// Makes the session of a subagent. One that may change files gets a
+    /// worktree, which has what `parent` has now, committed or not. Without git
+    /// it works in the parent's folder, which `background` does not allow.
+    pub fn create_subagent(
+        &self,
+        parent: &AgentSession,
+        description: &str,
+        kind: SubagentKind,
+        background: bool,
+    ) -> Result<AgentSession, String> {
+        let mut session = AgentSession::child_of(
+            parent,
+            parent.directory.clone(),
+            parent.provider.clone(),
+            parent.model.clone(),
+        );
+        session.id = format!("{SUBAGENT_PREFIX}{}", session.id);
+        session.title = Some(description.to_string());
+        session.source_directory = parent.directory.clone();
+        if kind == SubagentKind::General {
+            let worktree = self.worktree_service.provision_subagent(
+                &session.project_id,
+                &session.id,
+                std::path::Path::new(&parent.directory),
+            )?;
+            match worktree {
+                Some(worktree) => {
+                    session.source_directory =
+                        worktree.source_directory.to_string_lossy().to_string();
+                    session.directory = worktree.directory.to_string_lossy().to_string();
+                }
+                None if background => {
+                    return Err("this folder is not a git repository with a commit, so a \
+                                subagent that changes files would work in the same files as \
+                                you. Start it without `background`, or as `explore`"
+                        .to_string())
+                }
+                None => {}
+            }
+        }
+        let subagent = Subagent {
+            id: session.id.clone(),
+            parent_id: parent.id.clone(),
+            description: description.to_string(),
+            kind,
+            state: SubagentState::Queued,
+            result: String::new(),
+            run: 1,
+        };
+        if let Err(error) = SubagentRepository::insert(&self.db()?, &session, &subagent) {
+            let cleanup = self.cleanup_unpersisted_session(&session);
+            return Err([vec![error], cleanup].concat().join("; "));
+        }
+        Ok(session)
+    }
+
+    /// The subagents that the agent of a session started, oldest first.
+    pub fn subagents(&self, parent_id: &str) -> Result<Vec<Subagent>, String> {
+        SubagentRepository::of_parent(&self.db()?, parent_id)
+    }
+
+    pub fn subagent(&self, id: &str) -> Result<Option<Subagent>, String> {
+        SubagentRepository::find(&self.db()?, id)
+    }
+
+    /// The subagents that ended and whose result the agent of `parent_id` has
+    /// not seen.
+    pub fn unreported_subagents(&self, parent_id: &str) -> Result<Vec<Subagent>, String> {
+        SubagentRepository::unreported(&self.db()?, parent_id)
+    }
+
+    pub fn mark_subagent_reported(&self, subagent: &Subagent) -> Result<(), String> {
+        SubagentRepository::mark_reported(&self.db()?, &subagent.id, subagent.run)
+    }
+
+    pub fn begin_subagent_run(&self, id: &str) -> Result<(), String> {
+        SubagentRepository::begin_run(&self.db()?, id)
+    }
+
+    pub fn set_subagent_running(&self, id: &str) -> Result<(), String> {
+        SubagentRepository::set_running(&self.db()?, id)
+    }
+
+    pub fn finish_subagent(
+        &self,
+        id: &str,
+        state: SubagentState,
+        result: &str,
+        is_reported: bool,
+    ) -> Result<(), String> {
+        SubagentRepository::finish(&self.db()?, id, state, result, is_reported)
+    }
+
+    /// Finds the subagents whose process ended while they ran. A running one
+    /// holds its run lock, in this process or another.
+    pub fn settle_subagents(&self, parent_id: &str) -> Result<(), String> {
+        let db = self.db()?;
+        for subagent in SubagentRepository::of_parent(&db, parent_id)? {
+            if subagent.state.is_over() {
+                continue;
+            }
+            let Ok(_run) = self.acquire_run(&subagent.id) else {
+                continue;
+            };
+            // It may have ended between the list and the lock.
+            let current = SubagentRepository::find(&db, &subagent.id)?;
+            if current.is_some_and(|current| !current.state.is_over()) {
+                let state = SubagentState::Interrupted;
+                SubagentRepository::finish(&db, &subagent.id, state, "", false)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn worktrees(&self) -> &WorktreeService {
+        &self.worktree_service
+    }
+
+    /// The chats of a root session, without its subagents.
+    fn chats_of(db: &Database, root_id: &str) -> Result<Vec<AgentSession>, String> {
+        let mut chats = SessionRepository::children_of(db, root_id)?;
+        chats.retain(|chat| !is_subagent_id(&chat.id));
+        Ok(chats)
     }
 
     pub fn root_session(&self, session_id: &str) -> Result<AgentSession, String> {
@@ -213,10 +351,13 @@ impl SessionService {
         if root.parent_session_id.is_some() {
             return Err("session_chats requires a root session id".to_string());
         }
-        SessionRepository::children_of(&db, root_session_id)
+        Self::chats_of(&db, root_session_id)
     }
 
     pub fn create_session_chat(&self, session_id: &str) -> Result<CreatedSessionChat, String> {
+        if is_subagent_id(session_id) {
+            return Err("a subagent has no chats of its own".to_string());
+        }
         let db = self.db()?;
         let (session, root_guard) = self.lock_session_root(session_id)?;
         let mut _lifecycle_guards = vec![root_guard];
@@ -228,10 +369,10 @@ impl SessionService {
                 if root.parent_session_id.is_some() {
                     return Err("persistent chats cannot be nested below another chat".to_string());
                 }
-                let chat_count = SessionRepository::children_of(&db, &root.id)?.len();
+                let chat_count = Self::chats_of(&db, &root.id)?.len();
                 (root, None, chat_count, None)
             } else {
-                let existing_chats = SessionRepository::children_of(&db, &session.id)?;
+                let existing_chats = Self::chats_of(&db, &session.id)?;
                 if existing_chats.is_empty() {
                     let mut new_root = AgentSession::new(
                         session.project_id.clone(),
@@ -413,20 +554,20 @@ impl SessionService {
             });
         };
 
+        // The chats of a root and the subagents of both. A subagent's worktree
+        // belongs to its parent's folder, so it goes first.
         let mut sessions = Vec::new();
-        let mut child_guards = Vec::new();
-        if session.parent_session_id.is_none() {
-            sessions = SessionRepository::children_of(&db, id)?;
-            let mut child_ids = sessions
-                .iter()
-                .map(|session| session.id.as_str())
-                .collect::<Vec<_>>();
-            child_ids.sort_unstable();
-            child_guards = child_ids
-                .into_iter()
-                .map(|session_id| self.acquire_run(session_id))
-                .collect::<Result<Vec<_>, _>>()?;
+        for child in SessionRepository::children_of(&db, id)? {
+            sessions.extend(SessionRepository::children_of(&db, &child.id)?);
+            sessions.push(child);
         }
+        let mut child_ids =
+            sessions.iter().map(|session| session.id.as_str()).collect::<Vec<_>>();
+        child_ids.sort_unstable();
+        let child_guards = child_ids
+            .into_iter()
+            .map(|session_id| self.acquire_run(session_id))
+            .collect::<Result<Vec<_>, _>>()?;
         sessions.push(session);
         let _run_guards = (primary_guard, child_guards);
 
@@ -1191,7 +1332,8 @@ mod tests {
             "claude".to_string(),
         );
         let conversations = ConversationService::new(db_dir.path().join("conversations"));
-        conversations.create_conversation(&session.id).unwrap();
+        let said = || conversations.get_messages(&session.id).unwrap().len();
+        conversations.append_message(&session.id, crate::MessageRole::User, "hi".into()).unwrap();
         let snapshot = db_dir
             .path()
             .join("snapshots")
@@ -1209,13 +1351,14 @@ mod tests {
         service.retry_pending_cleanup();
         assert!(record.exists());
         assert!(snapshot.exists());
+        assert_eq!(said(), 1);
 
         drop(guard);
         service.retry_pending_cleanup();
 
         assert!(!record.exists());
         assert!(!snapshot.exists());
-        assert!(!conversations.get_conversation_path(&session.id).exists());
+        assert_eq!(said(), 0);
     }
 
     #[test]
